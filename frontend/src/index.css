@@ -1,0 +1,33 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --ql-bg: #f8fafc;
+    --ql-surface: #ffffff;
+    --ql-surface-elevated: #f1f5f9;
+    --ql-border: #e2e8f0;
+    --ql-text: #0f172a;
+    --ql-text-muted: #475569;
+  }
+
+  .dark {
+    --ql-bg: #090c12;
+    --ql-surface: #0f141e;
+    --ql-surface-elevated: #151c2a;
+    --ql-border: #1e293b;
+    --ql-text: #e2e8f0;
+    --ql-text-muted: #94a3b8;
+  }
+
+  body {
+    background-color: var(--ql-bg);
+    color: var(--ql-text);
+    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  code, pre, .font-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  }
+}
