@@ -1,4 +1,4 @@
-"""Data-access repository for QueryRun and QueryPlan records."""
+"""Data-access repository for QueryRun, QueryPlan, and Recommendation records."""
 
 import uuid
 
@@ -31,6 +31,7 @@ async def create_query_run(
     connection_id: uuid.UUID,
     raw_sql: str,
     normalized_sql: str | None,
+    sql_fingerprint: str | None,
     idempotency_key: str | None,
 ) -> QueryRun:
     """Create and persist a new queued QueryRun row."""
@@ -39,6 +40,7 @@ async def create_query_run(
         connection_id=connection_id,
         raw_sql=raw_sql,
         normalized_sql=normalized_sql,
+        sql_fingerprint=sql_fingerprint,
         statement_type="SELECT",
         explain_mode="explain",
         status="queued",
@@ -57,5 +59,21 @@ async def get_query_run_with_plan(
     """Fetch a QueryRun along with its optional one-to-one QueryPlan."""
     result = await session.scalars(
         select(QueryRun).options(selectinload(QueryRun.plan)).where(QueryRun.id == query_run_id)
+    )
+    return result.first()
+
+
+async def get_query_run_with_details(
+    session: AsyncSession,
+    query_run_id: uuid.UUID,
+) -> QueryRun | None:
+    """Fetch a QueryRun with both its QueryPlan and Recommendation rows."""
+    result = await session.scalars(
+        select(QueryRun)
+        .options(
+            selectinload(QueryRun.plan),
+            selectinload(QueryRun.recommendations),
+        )
+        .where(QueryRun.id == query_run_id)
     )
     return result.first()

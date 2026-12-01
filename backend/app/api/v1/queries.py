@@ -1,4 +1,4 @@
-"""SQL validation, async query analysis submission, job polling, and plan endpoints."""
+"""SQL validation, async query analysis submission, job polling, plan, and recommendation APIs."""
 
 import uuid
 
@@ -12,12 +12,14 @@ from app.schemas.query import (
     QueryAnalyzeResponse,
     QueryJobStatusResponse,
     QueryPlanResponse,
+    QueryRecommendationsResponse,
     QueryValidateRequest,
     QueryValidateResponse,
 )
 from app.services.query_service import (
     get_query_execution_plan,
     get_query_job_status,
+    get_query_recommendations,
     submit_query_analysis,
     validate_sql_query,
 )
@@ -57,10 +59,11 @@ async def analyze_query(
 )
 async def get_job_status(
     id: uuid.UUID,
+    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
     session: AsyncSession = Depends(get_app_db),
 ) -> QueryJobStatusResponse:
     """Poll lifecycle state (queued, running, completed, failed, timed_out) of an analysis job."""
-    return await get_query_job_status(session, id)
+    return await get_query_job_status(session, id, workspace_id=x_workspace_id)
 
 
 @router.get(
@@ -70,7 +73,22 @@ async def get_job_status(
 )
 async def get_query_plan(
     id: uuid.UUID,
+    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
     session: AsyncSession = Depends(get_app_db),
 ) -> QueryPlanResponse:
     """Return raw PostgreSQL EXPLAIN JSON and normalized React Flow tree for a completed run."""
-    return await get_query_execution_plan(session, id)
+    return await get_query_execution_plan(session, id, workspace_id=x_workspace_id)
+
+
+@router.get(
+    "/{id}/recommendations",
+    response_model=QueryRecommendationsResponse,
+    summary="Get Optimization Recommendations",
+)
+async def get_recommendations(
+    id: uuid.UUID,
+    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    session: AsyncSession = Depends(get_app_db),
+) -> QueryRecommendationsResponse:
+    """Return persisted evidence-backed optimization recommendations for a query run."""
+    return await get_query_recommendations(session, id, workspace_id=x_workspace_id)

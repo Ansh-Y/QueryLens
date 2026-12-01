@@ -71,6 +71,14 @@ async def test_validate_endpoint_accepts_select_and_rejects_dml(api_client: Asyn
     ok_body = ok_resp.json()
     assert ok_body["is_valid"] is True
     assert ok_body["metadata"]["tables"] == ["customers"]
+    assert len(ok_body["sql_fingerprint"]) == 64
+
+    equiv_resp = await api_client.post(
+        "/api/v1/queries/validate",
+        json={"sql": "select id, email from customers where tier = 'enterprise'"},
+    )
+    assert equiv_resp.status_code == 200
+    assert equiv_resp.json()["sql_fingerprint"] == ok_body["sql_fingerprint"]
 
     bad_resp = await api_client.post(
         "/api/v1/queries/validate",
@@ -137,6 +145,7 @@ async def test_analyze_queues_job_and_honors_idempotency(api_client: AsyncClient
         workspace_id=ws_id,
         connection_id=conn_id,
         status="queued",
+        sql_fingerprint="c" * 64,
         celery_task_id=None,
     )
 
@@ -183,6 +192,7 @@ async def test_analyze_queues_job_and_honors_idempotency(api_client: AsyncClient
         workspace_id=ws_id,
         connection_id=conn_id,
         status="completed",
+        sql_fingerprint="c" * 64,
         celery_task_id="celery-task-123",
     )
     app.dependency_overrides[get_app_db] = lambda: mock_session
@@ -214,6 +224,8 @@ async def test_analyze_queues_job_and_honors_idempotency(api_client: AsyncClient
 
 
 async def test_job_status_and_plan_endpoints_handle_states(api_client: AsyncClient) -> None:
+    from app.repositories.connection_repo import DEFAULT_DEMO_WORKSPACE_ID
+
     run_id = uuid.uuid4()
     conn_id = uuid.uuid4()
     now = datetime.now(UTC)
@@ -235,8 +247,10 @@ async def test_job_status_and_plan_endpoints_handle_states(api_client: AsyncClie
     # 409 when queued/running without plan
     running_run = SimpleNamespace(
         id=run_id,
+        workspace_id=DEFAULT_DEMO_WORKSPACE_ID,
         connection_id=conn_id,
         status="running",
+        sql_fingerprint="a" * 64,
         celery_task_id="task-1",
         explain_mode="explain",
         planning_time_ms=None,
@@ -265,10 +279,12 @@ async def test_job_status_and_plan_endpoints_handle_states(api_client: AsyncClie
     # 200 when completed with plan
     completed_run = SimpleNamespace(
         id=run_id,
+        workspace_id=DEFAULT_DEMO_WORKSPACE_ID,
         connection_id=conn_id,
         status="completed",
         raw_sql="SELECT * FROM orders LIMIT 5",
         normalized_sql="SELECT * FROM orders LIMIT 5",
+        sql_fingerprint="a" * 64,
         planning_time_ms=0.45,
         total_cost=10.5,
         plan=SimpleNamespace(
@@ -294,3 +310,86 @@ async def test_job_status_and_plan_endpoints_handle_states(api_client: AsyncClie
     assert plan_resp.status_code == 200
     assert plan_resp.json()["node_count"] == 2
     assert plan_resp.json()["has_seq_scan"] is True
+
+
+async def test_recommendations_endpoint_enforces_workspace_and_sorts_results(
+    api_client: AsyncClient,
+) -> None:
+    from app.repositories.connection_repo import DEFAULT_DEMO_WORKSPACE_ID
+
+    run_id = uuid.uuid4()
+    now = datetime.now(UTC)
+    rec_low = SimpleNamespace(
+        id=uuid.uuid4(),
+        query_run_id=run_id,
+        rule_id="R2",
+        category="sorting",
+        severity="medium",
+        title="Sort on orders",
+        explanation="Sort details",
+        evidence_json={"node_ids": ["n0"]},
+        suggested_optimization="Add composite index",
+        trade_offs="Write overhead",
+        confidence=0.75,
+        created_at=now,
+    )
+    rec_high = SimpleNamespace(
+        id=uuid.uuid4(),
+        query_run_id=run_id,
+        rule_id="R1",
+        category="indexing",
+        severity="high",
+        title="Index orders(status)",
+        explanation="Seq scan details",
+        evidence_json={"node_ids": ["n1"]},
+        suggested_optimization="Create B-tree index",
+        trade_offs="Write overhead",
+        confidence=0.88,
+        created_at=now,
+    )
+    run_with_recs = SimpleNamespace(
+        id=run_id,
+        workspace_id=DEFAULT_DEMO_WORKSPACE_ID,
+        status="completed",
+        sql_fingerprint="b" * 64,
+        plan=SimpleNamespace(
+            normalized_tree_json={
+                "rule_diagnostics": {
+                    "R1": {
+                        "rule_id": "R1",
+                        "status": "triggered",
+                        "reason": None,
+                        "findings_count": 1,
+                    },
+                    "R3": {
+                        "rule_id": "R3",
+                        "status": "insufficient_evidence",
+                        "reason": "No actual rows",
+                        "findings_count": 0,
+                    },
+                }
+            }
+        ),
+        recommendations=[rec_low, rec_high],
+    )
+
+    app.dependency_overrides[get_app_db] = lambda: AsyncMock()
+    try:
+        with patch(
+            "app.services.query_service.get_query_run_with_details",
+            new=AsyncMock(return_value=run_with_recs),
+        ):
+            ok_resp = await api_client.get(f"/api/v1/queries/{run_id}/recommendations")
+            forbidden_resp = await api_client.get(
+                f"/api/v1/queries/{run_id}/recommendations",
+                headers={"X-Workspace-Id": str(uuid.uuid4())},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert ok_resp.status_code == 200
+    body = ok_resp.json()
+    assert body["total_count"] == 2
+    assert [item["rule_id"] for item in body["recommendations"]] == ["R1", "R2"]
+    assert body["diagnostics"]["R3"]["status"] == "insufficient_evidence"
+    assert forbidden_resp.status_code == 403

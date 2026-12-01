@@ -1,4 +1,4 @@
-"""Pydantic v2 schemas for SQL validation, query analysis jobs, and execution plans."""
+"""Pydantic v2 schemas for SQL validation, query analysis jobs, plans, and recommendations."""
 
 import uuid
 from datetime import datetime
@@ -44,6 +44,8 @@ class QueryValidateResponse(BaseModel):
 
     is_valid: bool
     normalized_sql: str | None = None
+    sql_fingerprint: str | None = None
+    normalized_template: str | None = None
     metadata: SQLMetadataSchema | None = None
     errors: list[SQLValidationErrorSchema] = Field(default_factory=list)
 
@@ -63,6 +65,7 @@ class QueryAnalyzeResponse(BaseModel):
     query_run_id: uuid.UUID
     connection_id: uuid.UUID
     status: str
+    sql_fingerprint: str | None = None
     celery_task_id: str | None = None
     metadata: SQLMetadataSchema | None = None
 
@@ -74,6 +77,7 @@ class QueryJobStatusResponse(BaseModel):
     query_run_id: uuid.UUID
     connection_id: uuid.UUID
     status: str
+    sql_fingerprint: str | None = None
     celery_task_id: str | None = None
     explain_mode: str
     planning_time_ms: float | None = None
@@ -93,6 +97,7 @@ class QueryPlanResponse(BaseModel):
     status: str
     raw_sql: str
     normalized_sql: str | None = None
+    sql_fingerprint: str | None = None
     planning_time_ms: float | None = None
     total_cost: float | None = None
     node_count: int
@@ -103,3 +108,41 @@ class QueryPlanResponse(BaseModel):
     has_sort: bool
     raw_plan_json: Any
     normalized_tree_json: dict[str, Any]
+
+
+class RecommendationItemResponse(BaseModel):
+    """Single persisted evidence-backed optimization recommendation."""
+
+    id: uuid.UUID
+    query_run_id: uuid.UUID
+    rule_id: str
+    category: str
+    severity: str
+    title: str
+    explanation: str
+    evidence: dict[str, Any]
+    suggested_action: str
+    trade_offs: str
+    confidence_score: float
+    created_at: datetime
+
+
+class RuleDiagnosticResponse(BaseModel):
+    """Evaluation status of a single rule across a query run."""
+
+    rule_id: str
+    status: str
+    reason: str | None = None
+    findings_count: int = 0
+
+
+class QueryRecommendationsResponse(BaseModel):
+    """Persisted optimization recommendations and rule diagnostics for a query run."""
+
+    query_run_id: uuid.UUID
+    workspace_id: uuid.UUID
+    status: str
+    sql_fingerprint: str | None = None
+    recommendations: list[RecommendationItemResponse]
+    diagnostics: dict[str, RuleDiagnosticResponse] = Field(default_factory=dict)
+    total_count: int

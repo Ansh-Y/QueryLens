@@ -1,16 +1,21 @@
-"""Celery worker background tasks for QueryLens health and PostgreSQL EXPLAIN analysis."""
+"""Celery worker background tasks for QueryLens health, EXPLAIN, and recommendation generation."""
 
 import logging
 import uuid
+from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
 import psycopg
 from analyzer.execution_plan.plan_parser import PlanParseError, parse_explain_json
+from analyzer.optimizer.models import IndexDefinition, TableStatistics
+from analyzer.optimizer.recommendation_engine import RecommendationEngine
+from analyzer.optimizer.rules.base import parse_index_columns_from_def
+from analyzer.parser.fingerprint import FingerprintError, fingerprint_sql
 from analyzer.parser.sql_parser import validate_sql
 from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_sync_app_session
@@ -18,6 +23,7 @@ from app.core.security import CredentialCipher, CredentialEncryptionError, redac
 from app.models.connection import DBConnection
 from app.models.query_plan import QueryPlan
 from app.models.query_run import QueryRun
+from app.models.recommendation import Recommendation
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -33,12 +39,60 @@ def ping_worker() -> dict[str, str]:
     }
 
 
+def _collect_catalog_metadata(
+    cursor: psycopg.Cursor[Any],
+    table_names: list[str],
+) -> tuple[dict[str, TableStatistics], dict[str, list[IndexDefinition]]]:
+    """Safely inspect pg_class row estimates and pg_indexes for referenced target tables."""
+    clean_names = [t.split(".")[-1] for t in table_names if t]
+    if not clean_names:
+        return {}, {}
+
+    cursor.execute(
+        """
+        SELECT relname, GREATEST(reltuples, 0)::bigint
+        FROM pg_class
+        WHERE relkind = 'r' AND relname = ANY(%s)
+        """,
+        (clean_names,),
+    )
+    table_stats = {
+        str(relname): TableStatistics(table_name=str(relname), estimated_rows=int(est_rows))
+        for relname, est_rows in cursor.fetchall()
+    }
+
+    cursor.execute(
+        """
+        SELECT tablename, indexname, indexdef
+        FROM pg_indexes
+        WHERE schemaname = 'public' AND tablename = ANY(%s)
+        """,
+        (clean_names,),
+    )
+    index_metadata: dict[str, list[IndexDefinition]] = {}
+    for tablename, indexname, indexdef in cursor.fetchall():
+        tbl = str(tablename)
+        idx_def_str = str(indexdef)
+        index_metadata.setdefault(tbl, []).append(
+            IndexDefinition(
+                table_name=tbl,
+                index_name=str(indexname),
+                columns=parse_index_columns_from_def(idx_def_str),
+                is_unique="UNIQUE INDEX" in idx_def_str.upper(),
+                index_def=idx_def_str,
+            )
+        )
+
+    return table_stats, index_metadata
+
+
 def _execute_demo_explain_json(
     connection: DBConnection,
     normalized_sql: str,
     settings: Settings,
-) -> Any:
-    """Connect to the allowlisted demo DB as querylens_readonly and run EXPLAIN."""
+    tables: list[str] | None = None,
+) -> tuple[Any, dict[str, TableStatistics], dict[str, list[IndexDefinition]]]:
+    """Connect to the allowlisted demo DB as querylens_readonly and run EXPLAIN + catalog read."""
     if not connection.is_active or not connection.is_demo:
         raise ValueError("Connection is inactive or not an approved demo database.")
     if connection.host.lower() not in settings.allowed_target_hosts_set:
@@ -82,7 +136,9 @@ def _execute_demo_explain_json(
         row = cursor.fetchone()
         if row is None or not row[0]:
             raise PlanParseError("PostgreSQL EXPLAIN returned no output.")
-        return row[0]
+        raw_plan = row[0]
+        table_stats, index_metadata = _collect_catalog_metadata(cursor, tables or [])
+        return raw_plan, table_stats, index_metadata
 
 
 def _mark_run_failed(query_run_uuid: uuid.UUID, status_value: str, message: str) -> None:
@@ -101,7 +157,7 @@ def _mark_run_failed(query_run_uuid: uuid.UUID, status_value: str, message: str)
     max_retries=3,
 )
 def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
-    """Execute PostgreSQL EXPLAIN (SUMMARY, FORMAT JSON) and persist plan & metrics."""
+    """Execute PostgreSQL EXPLAIN, parse plan tree, generate recommendations, and persist all."""
     settings = get_settings()
     try:
         run_uuid = uuid.UUID(query_run_id)
@@ -139,9 +195,28 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
         _mark_run_failed(run_uuid, "failed", error_msg)
         return {"status": "failed", "query_run_id": query_run_id, "error": error_msg}
 
+    sql_fp: str | None = None
     try:
-        raw_plan = _execute_demo_explain_json(connection, validation.normalized_sql, settings)
+        sql_fp = fingerprint_sql(raw_sql).fingerprint
+    except FingerprintError:
+        sql_fp = None
+
+    tables = validation.metadata.tables if validation.metadata else []
+
+    try:
+        raw_plan, table_stats, index_metadata = _execute_demo_explain_json(
+            connection,
+            validation.normalized_sql,
+            settings,
+            tables=tables,
+        )
         parsed = parse_explain_json(raw_plan)
+        rec_batch = RecommendationEngine().analyze(
+            parsed,
+            validation.metadata,
+            table_stats=table_stats,
+            index_metadata=index_metadata,
+        )
     except psycopg.errors.QueryCanceled:
         msg = "Query planning exceeded configured statement or lock timeout."
         logger.warning(
@@ -191,6 +266,11 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
         _mark_run_failed(run_uuid, "failed", msg)
         return {"status": "failed", "query_run_id": query_run_id, "error": msg}
 
+    normalized_tree_payload = dict(parsed.normalized_tree_json)
+    normalized_tree_payload["rule_diagnostics"] = {
+        rule_id: asdict(diag) for rule_id, diag in rec_batch.diagnostics.items()
+    }
+
     with get_sync_app_session() as session:
         query_run = session.scalar(select(QueryRun).where(QueryRun.id == run_uuid))
         if query_run is None:
@@ -202,7 +282,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
                 workspace_id=query_run.workspace_id,
                 query_run_id=query_run.id,
                 raw_plan_json=raw_plan,
-                normalized_tree_json=parsed.normalized_tree_json,
+                normalized_tree_json=normalized_tree_payload,
                 node_count=parsed.metrics.node_count,
                 max_depth=parsed.metrics.max_depth,
                 has_seq_scan=parsed.metrics.has_seq_scan,
@@ -213,7 +293,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
             session.add(plan)
         else:
             plan.raw_plan_json = raw_plan
-            plan.normalized_tree_json = parsed.normalized_tree_json
+            plan.normalized_tree_json = normalized_tree_payload
             plan.node_count = parsed.metrics.node_count
             plan.max_depth = parsed.metrics.max_depth
             plan.has_seq_scan = parsed.metrics.has_seq_scan
@@ -221,7 +301,27 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
             plan.has_nested_loop = parsed.metrics.has_nested_loop
             plan.has_sort = parsed.metrics.has_sort
 
+        # Replace existing recommendations idempotently on retry/re-run.
+        session.execute(delete(Recommendation).where(Recommendation.query_run_id == query_run.id))
+        for rec in rec_batch.recommendations:
+            session.add(
+                Recommendation(
+                    workspace_id=query_run.workspace_id,
+                    query_run_id=query_run.id,
+                    rule_id=rec.rule_id,
+                    category=rec.category,
+                    severity=rec.severity,
+                    title=rec.title,
+                    explanation=rec.explanation,
+                    evidence_json=rec.evidence,
+                    suggested_optimization=rec.suggested_action,
+                    trade_offs=rec.trade_offs,
+                    confidence=rec.confidence_score,
+                )
+            )
+
         query_run.normalized_sql = validation.normalized_sql
+        query_run.sql_fingerprint = sql_fp or query_run.sql_fingerprint
         query_run.status = "completed"
         query_run.planning_time_ms = parsed.metrics.planning_time_ms
         query_run.total_cost = parsed.metrics.total_cost
@@ -234,4 +334,5 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
         "node_count": parsed.metrics.node_count,
         "total_cost": parsed.metrics.total_cost,
         "planning_time_ms": parsed.metrics.planning_time_ms,
+        "recommendations_count": len(rec_batch.recommendations),
     }

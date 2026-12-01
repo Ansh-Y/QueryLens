@@ -7,11 +7,13 @@ from unittest.mock import MagicMock, patch
 
 import psycopg
 import pytest
+from analyzer.optimizer.models import TableStatistics
 from celery.exceptions import Retry
 from cryptography.fernet import Fernet
 
 from app.core.config import Settings
 from app.models.query_plan import QueryPlan
+from app.models.recommendation import Recommendation
 from app.workers.tasks import analyze_query_task
 
 
@@ -32,6 +34,9 @@ class _FakeSession:
             return self._run
         return None
 
+    def execute(self, _stmt: object) -> None:
+        return None
+
     def add(self, obj: object) -> None:
         self.added.append(obj)
         if isinstance(obj, QueryPlan):
@@ -48,6 +53,7 @@ def _make_run_and_conn(status: str = "queued") -> tuple[SimpleNamespace, SimpleN
         connection_id=conn_id,
         raw_sql="SELECT id FROM orders WHERE status = 'paid' LIMIT 5;",
         normalized_sql=None,
+        sql_fingerprint=None,
         status=status,
         started_at=None,
         completed_at=None,
@@ -84,6 +90,7 @@ def test_analyze_task_completes_and_persists_plan() -> None:
                     {
                         "Node Type": "Seq Scan",
                         "Relation Name": "orders",
+                        "Filter": "((status)::text = 'paid'::text)",
                         "Startup Cost": 0.0,
                         "Total Cost": 1936.0,
                         "Plan Rows": 20000,
@@ -106,17 +113,25 @@ def test_analyze_task_completes_and_persists_plan() -> None:
     with (
         patch("app.workers.tasks.get_settings", return_value=settings),
         patch("app.workers.tasks.get_sync_app_session", _session_ctx),
-        patch("app.workers.tasks._execute_demo_explain_json", return_value=sample_raw_plan),
+        patch(
+            "app.workers.tasks._execute_demo_explain_json",
+            return_value=(sample_raw_plan, {"orders": TableStatistics("orders", 100000)}, {}),
+        ),
     ):
         result = analyze_query_task.run(str(run.id))
 
     assert result["status"] == "completed"
     assert result["node_count"] == 2
+    assert result["recommendations_count"] == 1
     assert run.status == "completed"
+    assert run.sql_fingerprint is not None and len(run.sql_fingerprint) == 64
     assert run.planning_time_ms == 0.42
     assert run.total_cost == 2.5
     assert isinstance(fake_session._plan, QueryPlan)
     assert fake_session._plan.has_seq_scan is True
+    persisted_recs = [obj for obj in fake_session.added if isinstance(obj, Recommendation)]
+    assert len(persisted_recs) == 1
+    assert persisted_recs[0].rule_id == "R1"
 
 
 def test_analyze_task_skips_when_already_completed() -> None:
