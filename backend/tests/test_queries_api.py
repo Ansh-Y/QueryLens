@@ -1,0 +1,296 @@
+"""Unit tests for connections, SQL validation, job submission, status polling, and plan APIs."""
+
+import uuid
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from cryptography.fernet import Fernet
+from httpx import AsyncClient
+
+from app.core.config import Settings, get_settings
+from app.core.database import get_app_db
+from app.main import app
+
+
+def _test_settings() -> Settings:
+    return Settings(
+        credential_encryption_key=Fernet.generate_key().decode("utf-8"),
+        demo_db_readonly_password="demo-ro-password",
+        allowed_target_hosts="demo-postgres,localhost,127.0.0.1",
+    )
+
+
+async def test_list_connections_excludes_secrets(api_client: AsyncClient) -> None:
+    fake_conn = SimpleNamespace(
+        id=uuid.uuid4(),
+        workspace_id=uuid.uuid4(),
+        name="Controlled Demo DB (querylens_demo)",
+        engine="postgresql",
+        host="demo-postgres",
+        port=5432,
+        database_name="querylens_demo",
+        username="querylens_readonly",
+        encrypted_password="fernet-encrypted-secret",
+        is_demo=True,
+        allow_explain_analyze=False,
+        is_active=True,
+    )
+
+    app.dependency_overrides[get_app_db] = lambda: AsyncMock()
+    app.dependency_overrides[get_settings] = _test_settings
+    try:
+        with (
+            patch(
+                "app.services.connection_service.ensure_demo_connection",
+                new=AsyncMock(return_value=fake_conn),
+            ),
+            patch(
+                "app.services.connection_service.list_active_connections",
+                new=AsyncMock(return_value=[fake_conn]),
+            ),
+        ):
+            response = await api_client.get("/api/v1/connections")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    items = response.json()
+    assert len(items) == 1
+    assert items[0]["name"] == "Controlled Demo DB (querylens_demo)"
+    assert "encrypted_password" not in items[0]
+    assert "username" not in items[0]
+
+
+async def test_validate_endpoint_accepts_select_and_rejects_dml(api_client: AsyncClient) -> None:
+    ok_resp = await api_client.post(
+        "/api/v1/queries/validate",
+        json={"sql": "SELECT id, email FROM customers WHERE tier = 'pro';"},
+    )
+    assert ok_resp.status_code == 200
+    ok_body = ok_resp.json()
+    assert ok_body["is_valid"] is True
+    assert ok_body["metadata"]["tables"] == ["customers"]
+
+    bad_resp = await api_client.post(
+        "/api/v1/queries/validate",
+        json={"sql": "DELETE FROM orders; SELECT 1;"},
+    )
+    assert bad_resp.status_code == 200
+    bad_body = bad_resp.json()
+    assert bad_body["is_valid"] is False
+    assert bad_body["errors"][0]["code"] == "MULTIPLE_STATEMENTS"
+
+
+async def test_analyze_rejects_invalid_sql_with_422(api_client: AsyncClient) -> None:
+    app.dependency_overrides[get_app_db] = lambda: AsyncMock()
+    try:
+        response = await api_client.post(
+            "/api/v1/queries/analyze",
+            json={"sql": "DROP TABLE customers"},
+        )
+    finally:
+        app.dependency_overrides.clear()
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["errors"][0]["code"] == "UNSUPPORTED_DDL"
+
+
+async def test_analyze_rejects_non_demo_connection_with_403(api_client: AsyncClient) -> None:
+    non_demo_conn = SimpleNamespace(
+        id=uuid.uuid4(),
+        workspace_id=uuid.uuid4(),
+        host="localhost",
+        is_demo=False,
+        is_active=True,
+    )
+    app.dependency_overrides[get_app_db] = lambda: AsyncMock()
+    app.dependency_overrides[get_settings] = _test_settings
+    try:
+        with patch(
+            "app.services.connection_service.get_connection_by_id",
+            new=AsyncMock(return_value=non_demo_conn),
+        ):
+            response = await api_client.post(
+                "/api/v1/queries/analyze",
+                json={"sql": "SELECT 1", "connection_id": str(non_demo_conn.id)},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 403
+
+
+async def test_analyze_queues_job_and_honors_idempotency(api_client: AsyncClient) -> None:
+    conn_id = uuid.uuid4()
+    ws_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    fake_conn = SimpleNamespace(
+        id=conn_id,
+        workspace_id=ws_id,
+        host="demo-postgres",
+        is_demo=True,
+        is_active=True,
+    )
+    fake_run = SimpleNamespace(
+        id=run_id,
+        workspace_id=ws_id,
+        connection_id=conn_id,
+        status="queued",
+        celery_task_id=None,
+    )
+
+    mock_session = AsyncMock()
+    app.dependency_overrides[get_app_db] = lambda: mock_session
+    app.dependency_overrides[get_settings] = _test_settings
+    try:
+        with (
+            patch(
+                "app.services.query_service.resolve_approved_connection",
+                new=AsyncMock(return_value=fake_conn),
+            ),
+            patch(
+                "app.services.query_service.get_query_run_by_idempotency_key",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "app.services.query_service.create_query_run",
+                new=AsyncMock(return_value=fake_run),
+            ),
+            patch(
+                "app.services.query_service.dispatch_analysis_job",
+                return_value="celery-task-123",
+            ) as mock_dispatch,
+        ):
+            resp = await api_client.post(
+                "/api/v1/queries/analyze",
+                headers={"Idempotency-Key": "req-abc"},
+                json={"sql": "SELECT id FROM orders LIMIT 5"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["job_id"] == str(run_id)
+    assert body["status"] == "queued"
+    assert body["celery_task_id"] == "celery-task-123"
+    mock_dispatch.assert_called_once_with(run_id)
+
+    # Duplicate idempotency key returns existing run without re-dispatching
+    existing_run = SimpleNamespace(
+        id=run_id,
+        workspace_id=ws_id,
+        connection_id=conn_id,
+        status="completed",
+        celery_task_id="celery-task-123",
+    )
+    app.dependency_overrides[get_app_db] = lambda: mock_session
+    app.dependency_overrides[get_settings] = _test_settings
+    try:
+        with (
+            patch(
+                "app.services.query_service.resolve_approved_connection",
+                new=AsyncMock(return_value=fake_conn),
+            ),
+            patch(
+                "app.services.query_service.get_query_run_by_idempotency_key",
+                new=AsyncMock(return_value=existing_run),
+            ),
+            patch("app.services.query_service.dispatch_analysis_job") as mock_dispatch_dup,
+        ):
+            dup_resp = await api_client.post(
+                "/api/v1/queries/analyze",
+                headers={"Idempotency-Key": "req-abc"},
+                json={"sql": "SELECT id FROM orders LIMIT 5"},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert dup_resp.status_code == 202
+    assert dup_resp.json()["job_id"] == str(run_id)
+    assert dup_resp.json()["status"] == "completed"
+    mock_dispatch_dup.assert_not_called()
+
+
+async def test_job_status_and_plan_endpoints_handle_states(api_client: AsyncClient) -> None:
+    run_id = uuid.uuid4()
+    conn_id = uuid.uuid4()
+    now = datetime.now(UTC)
+
+    # 404 when missing
+    app.dependency_overrides[get_app_db] = lambda: AsyncMock()
+    try:
+        with patch(
+            "app.services.query_service.get_query_run_with_plan",
+            new=AsyncMock(return_value=None),
+        ):
+            missing_job = await api_client.get(f"/api/v1/queries/jobs/{run_id}")
+            missing_plan = await api_client.get(f"/api/v1/queries/{run_id}/plan")
+    finally:
+        app.dependency_overrides.clear()
+    assert missing_job.status_code == 404
+    assert missing_plan.status_code == 404
+
+    # 409 when queued/running without plan
+    running_run = SimpleNamespace(
+        id=run_id,
+        connection_id=conn_id,
+        status="running",
+        celery_task_id="task-1",
+        explain_mode="explain",
+        planning_time_ms=None,
+        total_cost=None,
+        error_message=None,
+        started_at=now,
+        completed_at=None,
+        created_at=now,
+        plan=None,
+    )
+    app.dependency_overrides[get_app_db] = lambda: AsyncMock()
+    try:
+        with patch(
+            "app.services.query_service.get_query_run_with_plan",
+            new=AsyncMock(return_value=running_run),
+        ):
+            status_resp = await api_client.get(f"/api/v1/queries/jobs/{run_id}")
+            pending_plan_resp = await api_client.get(f"/api/v1/queries/{run_id}/plan")
+    finally:
+        app.dependency_overrides.clear()
+    assert status_resp.status_code == 200
+    assert status_resp.json()["status"] == "running"
+    assert status_resp.json()["has_plan"] is False
+    assert pending_plan_resp.status_code == 409
+
+    # 200 when completed with plan
+    completed_run = SimpleNamespace(
+        id=run_id,
+        connection_id=conn_id,
+        status="completed",
+        raw_sql="SELECT * FROM orders LIMIT 5",
+        normalized_sql="SELECT * FROM orders LIMIT 5",
+        planning_time_ms=0.45,
+        total_cost=10.5,
+        plan=SimpleNamespace(
+            node_count=2,
+            max_depth=1,
+            has_seq_scan=True,
+            has_index_scan=False,
+            has_nested_loop=False,
+            has_sort=False,
+            raw_plan_json=[{"Plan": {"Node Type": "Limit"}}],
+            normalized_tree_json={"nodes": [], "edges": [], "root": {}, "summary": {}},
+        ),
+    )
+    app.dependency_overrides[get_app_db] = lambda: AsyncMock()
+    try:
+        with patch(
+            "app.services.query_service.get_query_run_with_plan",
+            new=AsyncMock(return_value=completed_run),
+        ):
+            plan_resp = await api_client.get(f"/api/v1/queries/{run_id}/plan")
+    finally:
+        app.dependency_overrides.clear()
+    assert plan_resp.status_code == 200
+    assert plan_resp.json()["node_count"] == 2
+    assert plan_resp.json()["has_seq_scan"] is True
