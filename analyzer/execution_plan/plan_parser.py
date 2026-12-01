@@ -35,6 +35,11 @@ def _optional_int(raw: dict[str, Any], key: str) -> int | None:
     )
 
 
+def _optional_bool(raw: dict[str, Any], key: str) -> bool | None:
+    value = raw.get(key)
+    return bool(value) if isinstance(value, bool) else None
+
+
 def _optional_str(raw: dict[str, Any], key: str) -> str | None:
     value = raw.get(key)
     return str(value) if value is not None else None
@@ -113,16 +118,26 @@ def parse_explain_json(raw_payload: Any) -> ParsedExecutionPlan:
             actual_startup_time_ms=_optional_float(raw_node, "Actual Startup Time"),
             actual_total_time_ms=_optional_float(raw_node, "Actual Total Time"),
             actual_loops=_optional_int(raw_node, "Actual Loops"),
+            rows_removed_by_filter=_optional_int(raw_node, "Rows Removed by Filter"),
+            rows_removed_by_join_filter=_optional_int(
+                raw_node, "Rows Removed by Join Filter"
+            ),
             shared_hit_blocks=_optional_int(raw_node, "Shared Hit Blocks"),
             shared_read_blocks=_optional_int(raw_node, "Shared Read Blocks"),
+            temp_read_blocks=_optional_int(raw_node, "Temp Read Blocks"),
+            temp_written_blocks=_optional_int(raw_node, "Temp Written Blocks"),
             relation_name=_optional_str(raw_node, "Relation Name"),
             alias=_optional_str(raw_node, "Alias"),
             schema_name=_optional_str(raw_node, "Schema"),
             index_name=_optional_str(raw_node, "Index Name"),
             join_type=_optional_str(raw_node, "Join Type"),
+            inner_unique=_optional_bool(raw_node, "Inner Unique"),
             sort_key=_string_list(raw_node, "Sort Key"),
             sort_method=_optional_str(raw_node, "Sort Method"),
+            sort_space_used_kb=_optional_int(raw_node, "Sort Space Used"),
+            sort_space_type=_optional_str(raw_node, "Sort Space Type"),
             filter_condition=_optional_str(raw_node, "Filter"),
+            join_filter=_optional_str(raw_node, "Join Filter"),
             index_cond=_optional_str(raw_node, "Index Cond"),
             hash_cond=_optional_str(raw_node, "Hash Cond"),
             merge_cond=_optional_str(raw_node, "Merge Cond"),

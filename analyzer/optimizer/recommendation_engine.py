@@ -1,1 +1,77 @@
-"""Deterministic optimization recommendation engine (Phase 3/4 implementation)."""
+"""Deterministic evidence-based SQL optimization recommendation engine."""
+
+from collections.abc import Sequence
+
+from analyzer.execution_plan.plan_parser import ParsedExecutionPlan
+from analyzer.optimizer.models import (
+    IndexDefinition,
+    OptimizationContext,
+    RecommendationBatchResult,
+    RuleDiagnostic,
+    TableStatistics,
+)
+from analyzer.optimizer.rules import (
+    RuleR1IndexingOpportunity,
+    RuleR2ExpensiveSort,
+    RuleR3CardinalityMismatch,
+    RuleR4NestedLoopJoin,
+    RuleR5HighBufferReads,
+)
+from analyzer.optimizer.rules.base import OptimizationRule
+from analyzer.optimizer.scoring import deduplicate_and_rank
+from analyzer.parser.sql_parser import ParsedSQLMetadata
+
+
+class RecommendationEngine:
+    """Orchestrates deterministic rules, deduplication, and relevance sorting."""
+
+    def __init__(self, rules: Sequence[OptimizationRule] | None = None) -> None:
+        self._rules: tuple[OptimizationRule, ...] = (
+            tuple(rules)
+            if rules is not None
+            else (
+                RuleR1IndexingOpportunity(),
+                RuleR2ExpensiveSort(),
+                RuleR3CardinalityMismatch(),
+                RuleR4NestedLoopJoin(),
+                RuleR5HighBufferReads(),
+            )
+        )
+
+    def analyze(
+        self,
+        plan: ParsedExecutionPlan,
+        sql_metadata: ParsedSQLMetadata | None = None,
+        *,
+        table_stats: dict[str, TableStatistics] | None = None,
+        index_metadata: dict[str, list[IndexDefinition]] | None = None,
+    ) -> RecommendationBatchResult:
+        """Evaluate all configured rules against parsed plan and AST metadata."""
+        context = OptimizationContext(
+            plan=plan,
+            sql_metadata=sql_metadata,
+            table_stats=table_stats or {},
+            index_metadata=index_metadata or {},
+        )
+
+        raw_recommendations = []
+        diagnostics: dict[str, RuleDiagnostic] = {}
+
+        for rule in self._rules:
+            result = rule.evaluate(context)
+            raw_recommendations.extend(result.recommendations)
+            diagnostics[result.rule_id] = RuleDiagnostic(
+                rule_id=result.rule_id,
+                status=result.status,
+                reason=result.reason,
+                findings_count=len(result.recommendations),
+            )
+
+        deduped, duplicates_removed = deduplicate_and_rank(raw_recommendations)
+
+        return RecommendationBatchResult(
+            recommendations=deduped,
+            diagnostics=diagnostics,
+            total_raw_findings=len(raw_recommendations),
+            duplicates_removed=duplicates_removed,
+        )
