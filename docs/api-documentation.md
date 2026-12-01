@@ -6,7 +6,7 @@ OpenAPI interactive documentation is exposed in development at `/docs` and `/red
 
 ---
 
-## Implemented Endpoints (Phase 1 & Phase 2)
+## Implemented Endpoints (Phases 1–3)
 
 ### Health & Readiness
 
@@ -28,41 +28,40 @@ Provisions (idempotently) and returns active allowlisted target database connect
 
 ---
 
-### Query Validation & Analysis
+### Query Validation, Analysis, Plans & Recommendations
+
+All query retrieval routes (`/jobs/{id}`, `/{id}/plan`, `/{id}/recommendations`) accept an optional `X-Workspace-Id` header (defaulting to the active demo workspace when omitted) and enforce workspace isolation (`403 Forbidden` on mismatch).
 
 #### `POST /api/v1/queries/validate`
-Parses and validates a single read-only PostgreSQL `SELECT` query via `pglast`. Rejects invalid syntax, multi-statement input, DML/DDL/transaction control, writeable CTEs, locking clauses, `SELECT INTO`, system catalog tables, and non-allowlisted functions.
-- **Request**: `{"sql": "SELECT id, email FROM customers LIMIT 10;"}`
-- **200 OK**:
-  - `is_valid`: boolean
-  - `normalized_sql`: AST-reconstructed single `SELECT` query without trailing semicolon
-  - `metadata`: extracted `tables`, `cte_names`, `columns`, `joins`, clause flags
-  - `errors`: structured list of `{code, message, location}`
+Parses and validates a single read-only PostgreSQL `SELECT` query via `pglast`, computes its AST-normalized structural template, and generates a 64-character SHA-256 `sql_fingerprint`.
+- **Request**: `{"sql": "SELECT id, email FROM customers WHERE tier = 'pro';"}`
+- **200 OK**: `is_valid`, `normalized_sql`, `sql_fingerprint`, `normalized_template`, `metadata`, `errors`
 
 #### `POST /api/v1/queries/analyze`
-Validates SQL via `pglast`, checks connection allowlist (`is_demo=True`, host in `ALLOWED_TARGET_HOSTS`), persists a `query_runs` record, and dispatches Celery task `querylens.queries.analyze`. Honors optional `Idempotency-Key` header or body `idempotency_key`.
-- **Request**: `{"sql": "...", "connection_id": "<uuid-optional>", "idempotency_key": "<optional>"}`
-- **202 Accepted**: `{"job_id": "<uuid>", "query_run_id": "<uuid>", "connection_id": "<uuid>", "status": "queued", "celery_task_id": "...", "metadata": {...}}`
+Validates SQL via `pglast`, computes `sql_fingerprint`, checks connection allowlist (`is_demo=True`, host in `ALLOWED_TARGET_HOSTS`), persists a `query_runs` record, and dispatches Celery task `querylens.queries.analyze`. Honors optional `Idempotency-Key` header or body `idempotency_key`.
+- **202 Accepted**: `{"job_id": "<uuid>", "query_run_id": "<uuid>", "connection_id": "<uuid>", "status": "queued", "sql_fingerprint": "<sha256>", "celery_task_id": "...", "metadata": {...}}`
 - **422 Unprocessable Content**: SQL validation failure with structured error codes.
 - **403 Forbidden**: Non-demo or non-allowlisted target connection.
 
 #### `GET /api/v1/queries/jobs/{id}`
-Polls lifecycle status (`pending`, `queued`, `running`, `completed`, `failed`, `timed_out`) and summary planner metrics (`planning_time_ms`, `total_cost`, `has_plan`, `error_message`).
-- **200 OK** / **404 Not Found**
+Polls lifecycle status (`pending`, `queued`, `running`, `completed`, `failed`, `timed_out`), `sql_fingerprint`, and planner timing/cost metrics.
+- **200 OK** / **403 Forbidden** / **404 Not Found**
 
 #### `GET /api/v1/queries/{id}/plan`
-Returns the persisted raw PostgreSQL `EXPLAIN (SUMMARY, FORMAT JSON)` payload (`raw_plan_json`) and normalized React Flow tree/metrics (`normalized_tree_json`).
-- **200 OK**: Complete plan payload with `nodes`, `edges`, `root`, `summary`.
-- **404 Not Found**: Query run does not exist.
-- **409 Conflict**: Job is still `pending`, `queued`, or `running`.
-- **422 Unprocessable Content**: Job failed or timed out before producing a plan.
+Returns the persisted raw PostgreSQL `EXPLAIN (SUMMARY, FORMAT JSON)` payload (`raw_plan_json`), `sql_fingerprint`, and normalized React Flow tree/hotspot metrics (`normalized_tree_json`).
+- **200 OK** / **403 Forbidden** / **404 Not Found** / **409 Conflict** (still running) / **422 Unprocessable Content** (failed)
+
+#### `GET /api/v1/queries/{id}/recommendations`
+Returns persisted evidence-backed optimization recommendations (`R1`–`R5`) sorted by severity and confidence, alongside rule evaluation diagnostics (`triggered`, `passed`, `insufficient_evidence`).
+- **200 OK**: `query_run_id`, `workspace_id`, `status`, `sql_fingerprint`, `recommendations` (`id`, `rule_id`, `category`, `severity`, `title`, `explanation`, `evidence`, `suggested_action`, `trade_offs`, `confidence_score`, `created_at`), `diagnostics`, `total_count`
+- **403 Forbidden** / **404 Not Found** / **409 Conflict** (analysis still in flight)
 
 ---
 
-## Planned Endpoints (Phases 3–5)
+## Planned Endpoints (Phases 4–5)
 
 - **Authentication**: `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `GET /users/me`
 - **Workspaces**: `POST /workspaces`, `GET /workspaces`, `GET /workspaces/{id}`, `POST /workspaces/{id}/members`
 - **Database Connections**: `POST /connections`, `POST /connections/{id}/test`, `DELETE /connections/{id}`
-- **Query Analysis & History**: `GET /queries/{id}/recommendations`, `GET /queries/history`, `POST /queries/save`
+- **Query History & Saved Queries**: `GET /queries/history`, `POST /queries/save`
 - **Benchmarks**: `POST /benchmarks`, `GET /benchmarks/{id}`, `GET /benchmarks/{id}/compare`, `GET /benchmarks/history`

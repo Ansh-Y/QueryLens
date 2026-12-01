@@ -28,10 +28,11 @@
 - Wire SQL Workspace and Execution Plan Explorer in `frontend/` with Monaco Editor, React Flow interactive tree, and node inspector side panel.
 - Verify end-to-end PostgreSQL `EXPLAIN` pipeline via automated integration tests (`backend/tests_integration/test_vertical_slice_e2e.py`).
 
-### Phase 3: SQL Analysis & Deterministic Rule Engine
-- Complete AST-aware SQL normalization and SHA-256 structural fingerprinting (`analyzer/parser/fingerprint.py`).
-- Complete recursive Execution Plan Tree builder, pre/post-order traversals, node metric extraction, and expensive-node identification (`analyzer/execution_plan/`).
-- Implement Optimization Rules R1–R5 (`analyzer/optimizer/rules/`) with evidence payloads, trade-offs, confidence scoring, and unit tests for every rule.
+### Phase 3: SQL Analysis & Deterministic Rule Engine (Completed)
+- Complete AST-aware SQL literal normalization and SHA-256 structural fingerprinting (`analyzer/parser/fingerprint.py`).
+- Extend execution-plan tree metrics with cost distribution, sort/join summaries, and documented planner/hybrid hotspot scoring (`analyzer/execution_plan/`).
+- Implement independent deterministic Optimization Rules R1–R5 (`analyzer/optimizer/rules/`), relevance scoring, and deduplication (`analyzer/optimizer/recommendation_engine.py`, `scoring.py`) with unit tests for every rule.
+- Persist recommendations from the Celery pipeline, expose `GET /api/v1/queries/{id}/recommendations` with workspace isolation enforcement, integrate React Recommendations UI + filters, and record analyzer micro-benchmarks in `docs/benchmarks.md`.
 
 ### Phase 4: Advanced Engineering, DSA & Benchmarking
 - Complete Optimization Rules R6–R10.

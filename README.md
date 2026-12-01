@@ -2,9 +2,9 @@
 
 **SQL Performance Analyzer & Database Optimization Platform**
 
-QueryLens helps developers diagnose slow PostgreSQL queries by parsing SQL ASTs with `pglast`, executing controlled `EXPLAIN` plans asynchronously via Celery and Redis, visualizing execution trees with React Flow, and generating evidence-backed optimization recommendations.
+QueryLens helps developers diagnose slow PostgreSQL queries by parsing SQL ASTs with `pglast`, normalizing query structures to SHA-256 fingerprints, executing controlled `EXPLAIN` plans asynchronously via Celery and Redis, visualizing execution trees with React Flow, and generating deterministic, evidence-backed optimization recommendations.
 
-> **Current Milestone:** Phase 0 & Phase 1 (Monorepo Foundation, Application & Controlled Demo Databases, Alembic Schema + RLS Policies, FastAPI + Celery Skeleton, React + TypeScript Shell, Docker Compose, and CI Workflows).
+> **Current Milestone:** Phase 3 Complete (SQL Fingerprinting, Execution Plan Hotspot Analysis, Deterministic Optimization Rules R1–R5, Recommendation Persistence & API, Interactive Monaco + React Flow + Recommendations UI, and Verified PostgreSQL E2E Pipeline).
 
 ---
 
@@ -12,10 +12,10 @@ QueryLens helps developers diagnose slow PostgreSQL queries by parsing SQL ASTs 
 
 ```
 React + TypeScript SPA  ──▶  FastAPI API (/api/v1)  ──▶  PostgreSQL (querylens_app)
-                                   │
+(Monaco, React Flow)               │                       (Plans, Recommendations, RLS)
                                    ▼
                               Redis Queue  ──▶  Celery Worker  ──▶  PostgreSQL (querylens_demo)
-                                               (analyzer pkg)      (read-only role & timeouts)
+                                               (analyzer pkg)      (querylens_readonly, 50k/20k/100k/500k)
 ```
 
 For full details, see:
@@ -29,19 +29,23 @@ For full details, see:
 
 ---
 
-## Technology Stack
+## Key Implemented Features (Phases 1–3)
 
-- **Frontend**: React 19, TypeScript, Vite, Tailwind CSS v4, TanStack Query, Zustand, React Router, Monaco Editor, React Flow, Recharts
-- **Backend**: Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2.x, Alembic, psycopg 3, Celery, Redis, Cryptography (Fernet)
-- **Analysis Engine**: `pglast` (libpg_query), PostgreSQL `EXPLAIN (FORMAT JSON)`, custom DSA & deterministic rule engine
-- **Testing & Quality**: Pytest, HTTPX, Vitest, React Testing Library, Playwright, Ruff, Mypy
-- **Infrastructure**: Docker, Docker Compose, Nginx, GitHub Actions
+- **PostgreSQL AST Validation & Fingerprinting (`analyzer/parser/`)**: `pglast`-based single-statement read-only `SELECT` validator rejecting DML/DDL/transactions/writeable CTEs/locks/unsafe functions, plus AST literal normalization and SHA-256 structural fingerprinting.
+- **Execution Plan Tree & Hotspot Scoring (`analyzer/execution_plan/`)**: Parses PostgreSQL `EXPLAIN (FORMAT JSON)` into positioned React Flow graphs, cost distributions, sort/join summaries, and documented hotspot scores.
+- **Deterministic Rule Engine R1–R5 (`analyzer/optimizer/`)**:
+  - `R1`: Selective sequential scan indexing opportunities (checks table size, selectivity, and existing indexes)
+  - `R2`: Expensive sort operations and ordered index considerations
+  - `R3`: Estimated vs. actual row cardinality mismatch (explicitly marks `insufficient_evidence` when runtime metrics are absent)
+  - `R4`: Potentially inefficient nested-loop joins
+  - `R5`: High shared buffer reads (explicitly marks `insufficient_evidence` when buffer metrics are absent)
+- **Asynchronous Backend & Frontend Workspace**: FastAPI REST endpoints (`/connections`, `/queries/validate`, `/queries/analyze`, `/queries/jobs/{id}`, `/queries/{id}/plan`, `/queries/{id}/recommendations`), Celery worker with read-only connection enforcement, and React Workspace with Monaco Editor, React Flow node inspector, and filterable Recommendations UI.
 
 ---
 
 ## Quick Start (Docker Compose)
 
-1. Copy the example environment file and generate secrets:
+1. Copy the example environment file and configure keys:
    ```bash
    cp .env.example .env
    ```
@@ -49,23 +53,20 @@ For full details, see:
    ```bash
    docker compose up --build -d
    ```
-3. Run database migrations (also executed automatically on backend container startup):
+3. Seed the benchmark demo dataset (`50k` customers, `20k` products, `100k` orders, `500k` order items) if not already initialized:
    ```bash
-   docker compose exec backend alembic upgrade head
+   make seed-demo
    ```
 4. Verify endpoints:
-   - Frontend: `http://localhost:5173` (or `http://localhost:80` via Nginx profile)
+   - Frontend: `http://localhost:5173`
    - Backend Health: `http://localhost:8000/api/v1/health/ready`
    - OpenAPI Docs: `http://localhost:8000/docs`
 
 ---
 
-## Local Development
+## Testing & Benchmarking Commands
 
-See `Makefile` targets:
-- `make setup-backend` — Create Python 3.12 virtual environment and install dependencies
-- `make setup-frontend` — Install frontend npm dependencies
-- `make up` — Start PostgreSQL (`querylens_app`, `querylens_demo`) and Redis via Docker Compose
-- `make migrate` — Run Alembic migrations against `querylens_app`
-- `make test` — Run backend, analyzer, and frontend unit test suites
-- `make lint` — Run Ruff, Mypy, ESLint, and TypeScript checks
+- `make lint` — Run Ruff lint/format checks, Mypy (`backend/app`, `analyzer`), ESLint, and TypeScript (`tsc -b`)
+- `make test` — Run `analyzer/tests`, `backend/tests` (with coverage), and `frontend` Vitest suite
+- `make test-integration` — Run real PostgreSQL + Redis + Celery E2E integration tests against Docker Compose
+- `.venv/bin/python infrastructure/scripts/benchmark_phase3.py` — Run Phase 3 analyzer micro-benchmarks against `querylens_demo`

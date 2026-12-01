@@ -32,14 +32,17 @@
 - [x] Unit tests and real PostgreSQL + Celery end-to-end integration tests (`backend/tests_integration/test_vertical_slice_e2e.py`)
 
 ## Phase 3: SQL Analysis & Optimization Rules (R1–R5)
-- [ ] AST normalization & SHA-256 fingerprinting
-- [ ] Plan tree traversals, hotspot scoring, and expanded plan metrics
-- [ ] Rules R1–R5 with evidence & trade-offs + comprehensive unit tests
+- [x] AST-aware literal normalization & SHA-256 fingerprinting (`analyzer/parser/fingerprint.py`)
+- [x] Plan cost distribution, sort/join summaries, and documented hotspot scoring (`analyzer/execution_plan/metrics.py`)
+- [x] Independent optimization rules R1–R5 (`analyzer/optimizer/rules/r1_indexing.py` .. `r5_buffer_reads.py`), deduplication, and relevance ranking (`analyzer/optimizer/recommendation_engine.py`, `scoring.py`)
+- [x] Persisted recommendations in Celery pipeline + `GET /api/v1/queries/{id}/recommendations` with workspace isolation check
+- [x] Frontend Recommendations view (`RecommendationsList.tsx`, `RecommendationsPage.tsx`, Workspace `Recommendations` tab) with severity & category filters
+- [x] Independent unit tests per rule, integration E2E verification, and benchmark recording (`docs/benchmarks.md`)
 
 ## Phase 4: Advanced Engineering, DSA & Benchmarking
-- [ ] Rules R6–R10
-- [ ] Custom DSA implementations (LRU Cache, Top-K Min-Heap, Trie, Plan Tree, Sliding Window)
-- [ ] Query history, Redis caching, Celery retries, 20+ benchmark queries, and recorded benchmark report
+- [ ] Rules R6–R10 (`Repeated fingerprints`, `SELECT *`, `Correlated subqueries`, `Large OFFSET`, `Unsuitable index design`)
+- [ ] Custom DSA implementations (LRU Cache, Top-K Min-Heap, Trie, Plan Dependency Tree, Sliding Window)
+- [ ] Query history, Redis caching, Celery retries, 20+ benchmark queries, and full API load test report
 
 ## Phase 5: Production Auth, Security Hardening & QA
 - [ ] JWT authentication & workspace RBAC endpoints
