@@ -23,21 +23,23 @@
 - [x] Verify full stack startup, DB migrations, health checks, and initial backend + frontend tests
 
 ## Phase 2: First Working Vertical Slice
-- [ ] `pglast` single-statement SELECT parser & validator
-- [ ] Query validation & async analysis API endpoints
-- [ ] Celery worker `EXPLAIN (FORMAT JSON)` against `querylens_demo`
-- [ ] Frontend Monaco SQL Editor + React Flow plan visualization
-- [ ] Integration test verifying real PostgreSQL EXPLAIN pipeline
+- [x] `pglast` single-statement read-only SELECT validator & AST extractor (`analyzer/parser/sql_parser.py`, `ast_extractor.py`)
+- [x] Query validation, connection listing, async analysis submission, job status, and execution plan API endpoints (`backend/app/api/v1/queries.py`, `connections.py`)
+- [x] Celery worker `EXPLAIN (SUMMARY, FORMAT JSON)` execution against `querylens_demo` via `querylens_readonly` with timeouts, retries, and idempotency
+- [x] Execution plan parser, tree layout coordinates, and summary metrics (`analyzer/execution_plan/`)
+- [x] Deterministic 50k/20k/100k/500k demo dataset (`database/seeds/02_seed_benchmark.sql`) and verified sample queries (`database/sample_queries/starter.sql`)
+- [x] Frontend Monaco SQL Editor + React Flow interactive execution-plan tree and node inspector (`SqlWorkspacePage.tsx`, `ExecutionPlanPage.tsx`)
+- [x] Unit tests and real PostgreSQL + Celery end-to-end integration tests (`backend/tests_integration/test_vertical_slice_e2e.py`)
 
 ## Phase 3: SQL Analysis & Optimization Rules (R1–R5)
 - [ ] AST normalization & SHA-256 fingerprinting
-- [ ] Plan tree parser, traversals, and node metric aggregation
+- [ ] Plan tree traversals, hotspot scoring, and expanded plan metrics
 - [ ] Rules R1–R5 with evidence & trade-offs + comprehensive unit tests
 
 ## Phase 4: Advanced Engineering, DSA & Benchmarking
 - [ ] Rules R6–R10
 - [ ] Custom DSA implementations (LRU Cache, Top-K Min-Heap, Trie, Plan Tree, Sliding Window)
-- [ ] Query history, Redis caching, Celery retries, 100k/50k/500k/20k dataset & 20+ benchmark queries
+- [ ] Query history, Redis caching, Celery retries, 20+ benchmark queries, and recorded benchmark report
 
 ## Phase 5: Production Auth, Security Hardening & QA
 - [ ] JWT authentication & workspace RBAC endpoints

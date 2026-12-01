@@ -24,11 +24,17 @@ ps:
 migrate:
 	cd backend && ../.venv/bin/alembic upgrade head
 
+seed-demo:
+	docker compose exec -T demo-postgres sh -c 'psql -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' < database/seeds/02_seed_benchmark.sql
+
 test-analyzer:
 	.venv/bin/pytest analyzer/tests -v
 
 test-backend:
 	cd backend && ../.venv/bin/pytest tests -v --cov=app --cov-report=term-missing
+
+test-integration:
+	set -a && . ./.env && set +a && DEMO_DB_HOST=localhost DEMO_DB_PORT=5433 APP_DB_HOST=localhost APP_DB_PORT=5432 .venv/bin/pytest backend/tests_integration -v
 
 test-frontend:
 	cd frontend && npm test -- --run

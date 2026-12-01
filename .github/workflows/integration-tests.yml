@@ -8,7 +8,7 @@ on:
 
 jobs:
   integration:
-    name: PostgreSQL + Redis Integration Verification
+    name: PostgreSQL + Redis + Celery Integration Verification
     runs-on: ubuntu-latest
     services:
       app-postgres:
@@ -61,6 +61,7 @@ jobs:
       REDIS_URL: redis://localhost:6379/0
       CELERY_BROKER_URL: redis://localhost:6379/0
       CELERY_RESULT_BACKEND: redis://localhost:6379/1
+      EXPECT_BENCHMARK_DATASET: "0"
 
     steps:
       - uses: actions/checkout@v4
@@ -68,30 +69,34 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-      - name: Install dependencies
+      - name: Install dependencies and psql client
         run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
           pip install --no-deps -e ./analyzer
+      - name: Generate ephemeral CI encryption key
+        run: |
+          KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          echo "CREDENTIAL_ENCRYPTION_KEY=$KEY" >> "$GITHUB_ENV"
+      - name: Seed demo database schema and smoke data
+        run: |
+          PGPASSWORD=ci_demo_password psql -h localhost -p 5433 -U demo_admin -d querylens_demo -v ON_ERROR_STOP=1 -f database/schema/01_init_demo.sql
+          PGPASSWORD=ci_demo_password psql -h localhost -p 5433 -U demo_admin -d querylens_demo -v ON_ERROR_STOP=1 -f database/seeds/01_seed_smoke.sql
       - name: Run Alembic migrations and verify schema parity
         working-directory: backend
         run: |
           alembic upgrade head
           alembic check
-      - name: Verify live readiness endpoint against PostgreSQL and Redis
-        working-directory: backend
+      - name: Start API and Celery worker and run E2E vertical slice tests
         run: |
-          python -c "
-          import asyncio
-          from httpx import ASGITransport, AsyncClient
-          from app.main import app
-
-          async def verify():
-              async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
-                  resp = await client.get('/api/v1/health/ready')
-                  assert resp.status_code == 200, resp.text
-                  data = resp.json()
-                  assert data['status'] == 'ready', data
-
-          asyncio.run(verify())
-          "
+          uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 &
+          API_PID=$!
+          celery -A app.workers.celery_app:celery_app --workdir backend worker --loglevel=info --concurrency=2 &
+          WORKER_PID=$!
+          trap "kill $API_PID $WORKER_PID || true" EXIT
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/api/v1/health/ready; then break; fi
+            sleep 1
+          done
+          pytest backend/tests_integration -v
