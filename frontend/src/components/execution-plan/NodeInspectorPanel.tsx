@@ -39,6 +39,14 @@ export function NodeInspectorPanel({ node }: NodeInspectorPanelProps) {
         <MetricRow label="Startup Cost" value={node.startup_cost.toFixed(2)} />
         <MetricRow label="Total Cost" value={node.total_cost.toFixed(2)} />
         <MetricRow label="Exclusive Cost" value={node.exclusive_cost.toFixed(2)} />
+        <MetricRow
+          label="Cost Share"
+          value={node.cost_share_pct !== undefined ? `${node.cost_share_pct.toFixed(1)}%` : null}
+        />
+        <MetricRow
+          label="Hotspot Score"
+          value={node.hotspot_score !== undefined ? node.hotspot_score.toFixed(3) : null}
+        />
         <MetricRow label="Estimated Rows" value={node.plan_rows.toLocaleString()} />
         <MetricRow label="Plan Width (bytes)" value={node.plan_width} />
         <MetricRow label="Relation" value={node.relation_name} />
@@ -52,11 +60,17 @@ export function NodeInspectorPanel({ node }: NodeInspectorPanelProps) {
           value={node.sort_key.length > 0 ? node.sort_key.join(", ") : null}
         />
         <MetricRow label="Sort Method" value={node.sort_method} />
+        <MetricRow label="Sort Space Type" value={node.sort_space_type} />
+        <MetricRow
+          label="Sort Space (kB)"
+          value={node.sort_space_used_kb !== undefined ? node.sort_space_used_kb : null}
+        />
         <MetricRow
           label="Group Key"
           value={node.group_key.length > 0 ? node.group_key.join(", ") : null}
         />
         <MetricRow label="Filter" value={node.filter_condition} />
+        <MetricRow label="Join Filter" value={node.join_filter} />
         <MetricRow label="Index Cond" value={node.index_cond} />
         <MetricRow label="Hash Cond" value={node.hash_cond} />
         <MetricRow label="Merge Cond" value={node.merge_cond} />

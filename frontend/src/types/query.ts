@@ -36,6 +36,8 @@ export interface SQLMetadata {
 export interface QueryValidateResponse {
   is_valid: boolean;
   normalized_sql: string | null;
+  sql_fingerprint: string | null;
+  normalized_template: string | null;
   metadata: SQLMetadata | null;
   errors: SQLValidationError[];
 }
@@ -45,6 +47,7 @@ export interface QueryAnalyzeResponse {
   query_run_id: string;
   connection_id: string;
   status: string;
+  sql_fingerprint: string | null;
   celery_task_id: string | null;
   metadata: SQLMetadata | null;
 }
@@ -54,6 +57,7 @@ export interface QueryJobStatusResponse {
   query_run_id: string;
   connection_id: string;
   status: "pending" | "queued" | "running" | "completed" | "failed" | "timed_out" | string;
+  sql_fingerprint: string | null;
   celery_task_id: string | null;
   explain_mode: string;
   planning_time_ms: number | null;
@@ -73,12 +77,16 @@ export interface ExecutionPlanNodeData {
   startup_cost: number;
   total_cost: number;
   exclusive_cost: number;
+  cost_share_pct?: number;
+  hotspot_score?: number;
   plan_rows: number;
   plan_width: number | null;
   actual_rows: number | null;
   actual_startup_time_ms: number | null;
   actual_total_time_ms: number | null;
   actual_loops: number | null;
+  rows_removed_by_filter?: number | null;
+  rows_removed_by_join_filter?: number | null;
   shared_hit_blocks: number | null;
   shared_read_blocks: number | null;
   relation_name: string | null;
@@ -88,7 +96,10 @@ export interface ExecutionPlanNodeData {
   join_type: string | null;
   sort_key: string[];
   sort_method: string | null;
+  sort_space_used_kb?: number | null;
+  sort_space_type?: string | null;
   filter_condition: string | null;
+  join_filter?: string | null;
   index_cond: string | null;
   hash_cond: string | null;
   merge_cond: string | null;
@@ -115,6 +126,20 @@ export interface PlanGraphEdge {
   label?: string;
 }
 
+export interface NodeCostDistributionEntry {
+  node_id: string;
+  node_type: string;
+  relation_name: string | null;
+  exclusive_cost: number;
+  total_cost: number;
+  cost_share_pct: number;
+  plan_rows: number;
+  actual_rows: number | null;
+  exclusive_time_ms: number | null;
+  hotspot_score: number;
+  is_hotspot: boolean;
+}
+
 export interface PlanSummaryMetrics {
   node_count: number;
   max_depth: number;
@@ -133,6 +158,8 @@ export interface PlanSummaryMetrics {
   has_sort: boolean;
   has_aggregate: boolean;
   expensive_node_ids: string[];
+  cost_distribution?: NodeCostDistributionEntry[];
+  scoring_basis?: string;
 }
 
 export interface QueryPlanResponse {
@@ -141,6 +168,7 @@ export interface QueryPlanResponse {
   status: string;
   raw_sql: string;
   normalized_sql: string | null;
+  sql_fingerprint: string | null;
   planning_time_ms: number | null;
   total_cost: number | null;
   node_count: number;
@@ -155,5 +183,38 @@ export interface QueryPlanResponse {
     nodes: PlanGraphNode[];
     edges: PlanGraphEdge[];
     summary: PlanSummaryMetrics;
+    rule_diagnostics?: Record<string, RuleDiagnostic>;
   };
+}
+
+export interface RecommendationItem {
+  id: string;
+  query_run_id: string;
+  rule_id: string;
+  category: string;
+  severity: "critical" | "high" | "medium" | "low" | "info" | string;
+  title: string;
+  explanation: string;
+  evidence: Record<string, unknown>;
+  suggested_action: string;
+  trade_offs: string;
+  confidence_score: number;
+  created_at: string;
+}
+
+export interface RuleDiagnostic {
+  rule_id: string;
+  status: "triggered" | "passed" | "insufficient_evidence" | string;
+  reason: string | null;
+  findings_count: number;
+}
+
+export interface QueryRecommendationsResponse {
+  query_run_id: string;
+  workspace_id: string;
+  status: string;
+  sql_fingerprint: string | null;
+  recommendations: RecommendationItem[];
+  diagnostics: Record<string, RuleDiagnostic>;
+  total_count: number;
 }

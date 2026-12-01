@@ -281,6 +281,37 @@ describe("SqlWorkspacePage", () => {
           { status: 200 },
         );
       }
+      if (url.endsWith("/queries/job-111/recommendations")) {
+        return new Response(
+          JSON.stringify({
+            query_run_id: "job-111",
+            workspace_id: "00000000-0000-4000-8000-000000000002",
+            status: "completed",
+            sql_fingerprint: "a".repeat(64),
+            total_count: 1,
+            diagnostics: {
+              R1: { rule_id: "R1", status: "triggered", reason: null, findings_count: 1 },
+            },
+            recommendations: [
+              {
+                id: "rec-1",
+                query_run_id: "job-111",
+                rule_id: "R1",
+                category: "indexing",
+                severity: "high",
+                title: "Evaluate index on orders(status)",
+                explanation: "Sequential scan on orders.",
+                evidence: { node_ids: ["n1"] },
+                suggested_action: "Add B-tree index",
+                trade_offs: "Write overhead",
+                confidence_score: 0.88,
+                created_at: "2026-12-01T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
       return new Response("Not Found", { status: 404 });
     });
 
@@ -305,6 +336,12 @@ describe("SqlWorkspacePage", () => {
     expect(screen.getByText("Node n1 · Depth 1")).toBeInTheDocument();
     expect(screen.getAllByText("orders").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("(status = 'paid')")).toBeInTheDocument();
+
+    // Switch to Recommendations tab and confirm persisted recommendation renders
+    await user.click(screen.getByRole("button", { name: /Recommendations \(1\)/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Evaluate index on orders(status)")).toBeInTheDocument();
+    });
     expect(fetchSpy).toHaveBeenCalled();
   });
 });

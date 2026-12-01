@@ -3,6 +3,7 @@ import {
   fetchConnections,
   fetchExecutionPlan,
   fetchJobStatus,
+  fetchRecommendations,
   submitQueryAnalysis,
   validateSqlQuery,
 } from "../services/queriesApi";
@@ -48,6 +49,15 @@ export function useExecutionPlan(queryRunId: string | null, enabled: boolean) {
   return useQuery({
     queryKey: ["query-plan", queryRunId],
     queryFn: () => fetchExecutionPlan(queryRunId!),
+    enabled: Boolean(queryRunId) && enabled,
+    retry: 1,
+  });
+}
+
+export function useRecommendations(queryRunId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ["query-recommendations", queryRunId],
+    queryFn: () => fetchRecommendations(queryRunId!),
     enabled: Boolean(queryRunId) && enabled,
     retry: 1,
   });

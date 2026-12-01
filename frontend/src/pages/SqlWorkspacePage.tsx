@@ -4,11 +4,13 @@ import { EmptyState } from "../components/common/EmptyState";
 import { StatusBadge } from "../components/common/StatusBadge";
 import { SqlMonacoEditor } from "../components/editor/SqlMonacoEditor";
 import { ExecutionPlanTreeViewer } from "../components/execution-plan/ExecutionPlanTreeViewer";
+import { RecommendationsList } from "../components/recommendations/RecommendationsList";
 import {
   useAnalyzeQuery,
   useConnections,
   useExecutionPlan,
   useJobStatus,
+  useRecommendations,
   useValidateQuery,
 } from "../hooks/useQueryAnalysis";
 import { ApiError } from "../services/apiClient";
@@ -102,7 +104,7 @@ export function SqlWorkspacePage() {
     setSelectedPlanNodeId,
   } = useWorkspaceStore();
 
-  const [activeTab, setActiveTab] = useState<"tree" | "json">("tree");
+  const [activeTab, setActiveTab] = useState<"tree" | "recommendations" | "json">("tree");
 
   const connectionsQuery = useConnections();
   const validateMutation = useValidateQuery();
@@ -110,6 +112,7 @@ export function SqlWorkspacePage() {
   const jobQuery = useJobStatus(activeJobId);
   const isCompleted = jobQuery.data?.status === "completed";
   const planQuery = useExecutionPlan(activeJobId, isCompleted);
+  const recsQuery = useRecommendations(activeJobId, isCompleted);
 
   useEffect(() => {
     const firstConnection = connectionsQuery.data?.[0];
@@ -151,7 +154,7 @@ export function SqlWorkspacePage() {
           <h1 className="text-lg font-semibold text-[var(--ql-text)]">SQL Workspace</h1>
           <p className="mt-1 text-xs text-[var(--ql-text-muted)]">
             Validate read-only PostgreSQL SELECT queries via pglast and inspect live execution
-            plans.
+            plans and optimization findings.
           </p>
         </div>
 
@@ -246,6 +249,9 @@ export function SqlWorkspacePage() {
                   <span>
                     Tables: {validateMutation.data.metadata.tables.join(", ") || "none"}
                   </span>
+                  {validateMutation.data.sql_fingerprint && (
+                    <span>FP: {validateMutation.data.sql_fingerprint.slice(0, 12)}</span>
+                  )}
                   {validateMutation.data.metadata.cte_names.length > 0 && (
                     <span>CTEs: {validateMutation.data.metadata.cte_names.join(", ")}</span>
                   )}
@@ -288,6 +294,11 @@ export function SqlWorkspacePage() {
               {isJobInFlight && <Loader2 className="h-3 w-3 animate-spin" />}
               <span className="uppercase">{jobQuery.data.status}</span>
             </StatusBadge>
+            {jobQuery.data.sql_fingerprint && (
+              <span className="rounded border border-[var(--ql-border)] bg-[var(--ql-surface-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--ql-text-muted)]">
+                FP {jobQuery.data.sql_fingerprint.slice(0, 12)}
+              </span>
+            )}
             {jobQuery.data.error_message && (
               <span className="text-rose-400">{jobQuery.data.error_message}</span>
             )}
@@ -356,6 +367,17 @@ export function SqlWorkspacePage() {
               </button>
               <button
                 type="button"
+                onClick={() => setActiveTab("recommendations")}
+                className={`rounded px-3 py-1 font-medium ${
+                  activeTab === "recommendations"
+                    ? "bg-sky-500/20 text-sky-400"
+                    : "text-[var(--ql-text-muted)] hover:text-[var(--ql-text)]"
+                }`}
+              >
+                Recommendations ({recsQuery.data?.total_count ?? 0})
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveTab("json")}
                 className={`rounded px-3 py-1 font-medium ${
                   activeTab === "json"
@@ -374,6 +396,19 @@ export function SqlWorkspacePage() {
               selectedNodeId={selectedPlanNodeId}
               onSelectNode={setSelectedPlanNodeId}
             />
+          ) : activeTab === "recommendations" ? (
+            recsQuery.isLoading ? (
+              <div className="flex items-center justify-center rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] py-12 text-xs text-[var(--ql-text-muted)]">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin text-sky-400" />
+                Loading recommendations...
+              </div>
+            ) : recsQuery.data ? (
+              <RecommendationsList data={recsQuery.data} />
+            ) : (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
+                Unable to load persisted recommendations for this query run.
+              </div>
+            )
           ) : (
             <pre className="max-h-[520px] overflow-auto rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] p-4 font-mono text-xs text-[var(--ql-text)]">
               {JSON.stringify(planQuery.data.raw_plan_json, null, 2)}

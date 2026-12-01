@@ -3,6 +3,7 @@ import type {
   QueryAnalyzeResponse,
   QueryJobStatusResponse,
   QueryPlanResponse,
+  QueryRecommendationsResponse,
   QueryValidateResponse,
 } from "../types/query";
 import { apiFetch } from "./apiClient";
@@ -35,4 +36,8 @@ export function fetchJobStatus(jobId: string): Promise<QueryJobStatusResponse> {
 
 export function fetchExecutionPlan(queryRunId: string): Promise<QueryPlanResponse> {
   return apiFetch<QueryPlanResponse>(`/queries/${queryRunId}/plan`);
+}
+
+export function fetchRecommendations(queryRunId: string): Promise<QueryRecommendationsResponse> {
+  return apiFetch<QueryRecommendationsResponse>(`/queries/${queryRunId}/recommendations`);
 }
