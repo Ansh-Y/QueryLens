@@ -1,0 +1,43 @@
+name: Docker Image Build
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  docker-build:
+    name: Build Backend and Frontend Images
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate Compose configuration
+        env:
+          APP_DB_PASSWORD: ci-placeholder-password
+          APP_RUNTIME_DB_PASSWORD: ci-placeholder-password
+          DEMO_DB_ADMIN_PASSWORD: ci-placeholder-password
+          DEMO_DB_READONLY_PASSWORD: ci-placeholder-password
+        run: |
+          cp .env.example .env
+          docker compose config -q
+      - name: Build backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infrastructure/docker/backend.Dockerfile
+          push: false
+          tags: querylens-backend:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Build frontend production image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infrastructure/docker/frontend.Dockerfile
+          target: prod
+          push: false
+          tags: querylens-frontend:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

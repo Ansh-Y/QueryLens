@@ -1,0 +1,97 @@
+name: Integration Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  integration:
+    name: PostgreSQL + Redis Integration Verification
+    runs-on: ubuntu-latest
+    services:
+      app-postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: querylens_app
+          POSTGRES_USER: querylens
+          POSTGRES_PASSWORD: ci_app_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U querylens -d querylens_app"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      demo-postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: querylens_demo
+          POSTGRES_USER: demo_admin
+          POSTGRES_PASSWORD: ci_demo_password
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U demo_admin -d querylens_demo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      APP_DB_HOST: localhost
+      APP_DB_PORT: 5432
+      APP_DB_NAME: querylens_app
+      APP_DB_USER: querylens
+      APP_DB_PASSWORD: ci_app_password
+      DEMO_DB_HOST: localhost
+      DEMO_DB_PORT: 5433
+      DEMO_DB_NAME: querylens_demo
+      DEMO_DB_READONLY_USER: demo_admin
+      DEMO_DB_READONLY_PASSWORD: ci_demo_password
+      REDIS_URL: redis://localhost:6379/0
+      CELERY_BROKER_URL: redis://localhost:6379/0
+      CELERY_RESULT_BACKEND: redis://localhost:6379/1
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install --no-deps -e ./analyzer
+      - name: Run Alembic migrations and verify schema parity
+        working-directory: backend
+        run: |
+          alembic upgrade head
+          alembic check
+      - name: Verify live readiness endpoint against PostgreSQL and Redis
+        working-directory: backend
+        run: |
+          python -c "
+          import asyncio
+          from httpx import ASGITransport, AsyncClient
+          from app.main import app
+
+          async def verify():
+              async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as client:
+                  resp = await client.get('/api/v1/health/ready')
+                  assert resp.status_code == 200, resp.text
+                  data = resp.json()
+                  assert data['status'] == 'ready', data
+
+          asyncio.run(verify())
+          "
