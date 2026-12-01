@@ -1,0 +1,162 @@
+services:
+  app-postgres:
+    image: postgres:16-alpine
+    container_name: querylens-app-postgres
+    environment:
+      POSTGRES_DB: ${APP_DB_NAME:-querylens_app}
+      POSTGRES_USER: ${APP_DB_USER:-querylens}
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set in .env}
+      APP_RUNTIME_DB_USER: ${APP_RUNTIME_DB_USER:-querylens_runtime}
+      APP_RUNTIME_DB_PASSWORD: ${APP_RUNTIME_DB_PASSWORD:?APP_RUNTIME_DB_PASSWORD must be set in .env}
+    ports:
+      - "${APP_DB_PORT:-5432}:5432"
+    volumes:
+      - app_pg_data:/var/lib/postgresql/data
+      - ./infrastructure/scripts/init-app-db.sh:/docker-entrypoint-initdb.d/01-init-app-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${APP_DB_USER:-querylens} -d ${APP_DB_NAME:-querylens_app}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  demo-postgres:
+    image: postgres:16-alpine
+    container_name: querylens-demo-postgres
+    environment:
+      POSTGRES_DB: ${DEMO_DB_NAME:-querylens_demo}
+      POSTGRES_USER: ${DEMO_DB_ADMIN_USER:-demo_admin}
+      POSTGRES_PASSWORD: ${DEMO_DB_ADMIN_PASSWORD:?DEMO_DB_ADMIN_PASSWORD must be set in .env}
+      DEMO_DB_READONLY_USER: ${DEMO_DB_READONLY_USER:-querylens_readonly}
+      DEMO_DB_READONLY_PASSWORD: ${DEMO_DB_READONLY_PASSWORD:?DEMO_DB_READONLY_PASSWORD must be set in .env}
+    ports:
+      - "5433:5432"
+    volumes:
+      - demo_pg_data:/var/lib/postgresql/data
+      - ./database/schema:/opt/querylens-db/schema:ro
+      - ./database/seeds:/opt/querylens-db/seeds:ro
+      - ./infrastructure/scripts/init-demo-db.sh:/docker-entrypoint-initdb.d/01-init-demo-db.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DEMO_DB_ADMIN_USER:-demo_admin} -d ${DEMO_DB_NAME:-querylens_demo}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: querylens-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  backend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/backend.Dockerfile
+    container_name: querylens-backend
+    env_file:
+      - .env
+    environment:
+      RUN_MIGRATIONS: "true"
+      APP_DB_HOST: app-postgres
+      APP_DB_PORT: 5432
+      DEMO_DB_HOST: demo-postgres
+      DEMO_DB_PORT: 5432
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app/backend
+      - ./analyzer:/app/analyzer
+    depends_on:
+      app-postgres:
+        condition: service_healthy
+      demo-postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health').read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/backend.Dockerfile
+    container_name: querylens-worker
+    command: ["celery", "-A", "app.workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    env_file:
+      - .env
+    environment:
+      RUN_MIGRATIONS: "false"
+      APP_DB_HOST: app-postgres
+      APP_DB_PORT: 5432
+      DEMO_DB_HOST: demo-postgres
+      DEMO_DB_PORT: 5432
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - ./backend:/app/backend
+      - ./analyzer:/app/analyzer
+    depends_on:
+      app-postgres:
+        condition: service_healthy
+      demo-postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app:celery_app inspect ping -d celery@$$HOSTNAME"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 15s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/frontend.Dockerfile
+      target: dev
+    container_name: querylens-frontend
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+      VITE_BACKEND_PROXY_TARGET: http://backend:8000
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./frontend:/app/frontend
+      - /app/frontend/node_modules
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: querylens-nginx
+    profiles: ["proxy"]
+    ports:
+      - "8080:80"
+    volumes:
+      - ./infrastructure/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_started
+
+volumes:
+  app_pg_data:
+  demo_pg_data:
+  redis_data:
