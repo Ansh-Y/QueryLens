@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "querylens-analyzer"
+version = "0.1.0"
+description = "PostgreSQL AST parser, execution plan analyzer, custom DSA primitives, and deterministic optimization engine for QueryLens"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pglast==8.9",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-cov>=6.0",
+]
+
+[tool.setuptools]
+packages = [
+    "analyzer",
+    "analyzer.parser",
+    "analyzer.execution_plan",
+    "analyzer.algorithms",
+    "analyzer.optimizer",
+    "analyzer.optimizer.rules",
+]
+
+[tool.setuptools.package-dir]
+"analyzer" = "."
