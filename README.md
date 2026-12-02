@@ -2,7 +2,11 @@
 
 **Advanced SQL Performance Analyzer & Database Optimization Platform**
 
-QueryLens is a production-oriented PostgreSQL performance diagnostics platform built for software and database engineers. Instead of treating SQL optimization as black-box guesswork, QueryLens parses queries using real PostgreSQL C/libpg_query ASTs (`pglast`), executes isolated `EXPLAIN (SUMMARY, FORMAT JSON)` plans asynchronously via Celery and Redis, visualizes execution trees with post-order subtree hotspot scoring, runs deterministic optimization rules (`R1`–`R10`), and enforces strict workspace isolation via JWT authentication, RBAC, and non-superuser PostgreSQL Row-Level Security (RLS).
+- **Live Website**: [https://querylens-web-ts9a.onrender.com](https://querylens-web-ts9a.onrender.com) *(Free-tier portfolio deployment — allow 30–60s cold start if sleeping after 15 min idle)*
+- **GitHub Repository**: [https://github.com/Ansh-Y/QueryLens](https://github.com/Ansh-Y/QueryLens)
+- **Guided Interactive Demo**: Open [https://querylens-web-ts9a.onrender.com](https://querylens-web-ts9a.onrender.com) and click **Explore Guided Demo Workspace** (no registration required) to provision an isolated sandboxed workspace backed by the `500k+`-row synthetic PostgreSQL dataset.
+
+QueryLens is a production-oriented PostgreSQL performance diagnostics platform built for software and database engineers. Instead of treating SQL optimization as black-box guesswork, QueryLens parses queries using real PostgreSQL C/libpg_query ASTs (`pglast`), executes isolated `EXPLAIN (SUMMARY, FORMAT JSON)` plans asynchronously via Celery/Redis (or bounded inline execution in `$0/month` free-demo mode), visualizes execution trees with post-order subtree hotspot scoring, runs deterministic optimization rules (`R1`–`R10`), and enforces strict workspace isolation via JWT authentication, RBAC, and non-superuser PostgreSQL Row-Level Security (RLS).
 
 ---
 
@@ -217,8 +221,9 @@ make db-backup
 
 ## Deployment Instructions
 
-Choose between local/VPS **Production Docker Compose** (`docker-compose.prod.yml`) or **Cloud PaaS** (`Vercel` + `Render` Blueprint + `Neon` / `Upstash`):
-- Full step-by-step setup, secret generation commands, backup/restore automation, and provider approval gates: [Deployment Guide](docs/deployment-guide.md) & [Cloud Architecture Comparison](docs/cloud-architecture-comparison.md).
+Choose between local/VPS **Production Docker Compose** (`docker-compose.prod.yml`), **Cloud PaaS** (`render.yaml`), or the **\$0/Month Free-Tier Portfolio Blueprint** (`infrastructure/deploy/render.free.yaml`):
+- **Live Cloud Topology**: Render Static Site (`https://querylens-web-ts9a.onrender.com`, proxying `/api/*` same-origin) + Render Free Docker Web Service (`QUERY_EXECUTION_MODE=free_demo`, `CELERY_ENABLED=false`, `REDIS_ENABLED=false`) + Dual **Neon Free PostgreSQL 16** projects (`querylens_app` control plane with RLS + `querylens_demo` `79 MB` benchmark dataset).
+- Step-by-step guides & limitations: [Free-Tier Deployment Guide](docs/free-tier-deployment-guide.md), [Free-Tier Limitations](docs/free-tier-limitations.md), [Full Deployment Guide](docs/deployment-guide.md), and [Cloud Architecture Comparison](docs/cloud-architecture-comparison.md).
 
 ---
 
@@ -226,5 +231,9 @@ Choose between local/VPS **Production Docker Compose** (`docker-compose.prod.yml
 
 - **PostgreSQL Dialects Only**: QueryLens relies on PostgreSQL's native `libpg_query` (`pglast`) parser and `EXPLAIN (FORMAT JSON)` format; MySQL, SQLite, and SQL Server execution plans are out of scope.
 - **Controlled Demo Connections Only by Default**: Arbitrary remote production PostgreSQL hosts are blocked unless explicitly added to `ALLOWED_TARGET_HOSTS`, preventing SSRF or accidental load against external production databases.
-- **Planner-Only Comparisons Without Controlled `EXPLAIN ANALYZE` Flag**: Cost deltas reflect PostgreSQL optimizer units rather than wall-clock runtime unless a controlled demo connection explicitly enables `allow_explain_analyze=true`.
-- **Hosted Free-Tier Worker Cost Constraints**: Render's free web tier sleeps after inactivity and background Celery workers require an active worker tier (e.g., Render Starter / Railway Hobby / `$5/mo` VPS Compose).
+- **Planner-Only Comparisons Without Controlled `EXPLAIN ANALYZE` Flag**: Cost deltas reflect PostgreSQL optimizer units rather than wall-clock runtime unless a controlled demo connection explicitly enables `allow_explain_analyze=true` (`false` in the public demo).
+- **Free-Tier Demo Hosting Constraints**:
+  - **Cold Starts**: The free Render Web Service spins down after 15 min idle (`~30–60s` cold wake), and Neon Free computes auto-suspend after 5 min idle (`~0.5–2s` wake).
+  - **Bounded Inline Execution (`CELERY_ENABLED=false`)**: No always-on Celery worker runs on the free tier; `free_demo` bounds concurrent `EXPLAIN` requests (`max=2`) with active PostgreSQL query cancellation (`15s` timeout).
+  - **In-Memory Cache & Rate Limits (`REDIS_ENABLED=false`)**: Per-process L1 `LRUCache` and bounded (5,000-key) in-memory sliding-window rate limits reset upon container restart or idle spin-down.
+  - **Database Quotas**: Hosted on two Neon Free `1 GB` / `100` CU-hour/month PostgreSQL projects (`querylens_demo` benchmark seed uses `79 MB`).
