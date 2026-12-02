@@ -567,5 +567,8 @@ def test_neon_connect_args_and_render_free_blueprint_safety() -> None:
     assert env_map["REDIS_ENABLED"] == "false"
     assert env_map["RUN_MIGRATIONS"] == "true"
     assert env_map["COOKIE_SECURE"] == "true"
-    assert env_map["COOKIE_SAMESITE"] == "none"
+    assert env_map["COOKIE_SAMESITE"] == "lax"
     assert env_map["TRUSTED_PROXY_IPS"] == "10.0.0.0/8,172.16.0.0/12"
+    routes = web_svc["routes"]
+    assert routes[0]["source"] == "/api/*"
+    assert routes[1]["source"] == "/*"

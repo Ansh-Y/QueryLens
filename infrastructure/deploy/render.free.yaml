@@ -74,7 +74,7 @@ services:
       - key: COOKIE_SECURE
         value: "true"
       - key: COOKIE_SAMESITE
-        value: none
+        value: lax
       - key: CORS_ORIGINS
         sync: false
       - key: METRICS_BEARER_TOKEN
@@ -88,7 +88,7 @@ services:
     staticPublishPath: dist
     envVars:
       - key: VITE_API_BASE_URL
-        sync: false
+        value: /api/v1
     headers:
       - path: /*
         name: X-Content-Type-Options
@@ -106,6 +106,9 @@ services:
         name: Cache-Control
         value: public, max-age=31536000, immutable
     routes:
+      - type: rewrite
+        source: /api/*
+        destination: https://querylens-api-ts9a.onrender.com/api/*
       - type: rewrite
         source: /*
         destination: /index.html
