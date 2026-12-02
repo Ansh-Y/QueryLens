@@ -30,6 +30,20 @@ class IndexDefinition:
 
 
 @dataclass(frozen=True)
+class FingerprintStatistics:
+    """Historical execution statistics for a normalized SQL fingerprint within a workspace."""
+
+    sql_fingerprint: str
+    execution_count: int
+    avg_total_cost: float | None = None
+    max_total_cost: float | None = None
+    avg_execution_time_ms: float | None = None
+    max_execution_time_ms: float | None = None
+    avg_planning_time_ms: float | None = None
+    window_hours: int | None = None
+
+
+@dataclass(frozen=True)
 class OptimizationContext:
     """Input bundle evaluated independently by every optimization rule."""
 
@@ -37,6 +51,7 @@ class OptimizationContext:
     sql_metadata: ParsedSQLMetadata | None = None
     table_stats: dict[str, TableStatistics] = field(default_factory=dict)
     index_metadata: dict[str, list[IndexDefinition]] = field(default_factory=dict)
+    fingerprint_stats: FingerprintStatistics | None = None
 
 
 @dataclass(frozen=True)

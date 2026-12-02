@@ -31,6 +31,14 @@ class SQLMetadataSchema(BaseModel):
     has_aggregation: bool
     has_distinct: bool
     has_limit: bool
+    select_star_count: int = 0
+    select_star_targets: list[str] = Field(default_factory=list)
+    has_offset: bool = False
+    offset_value: int | None = None
+    has_correlated_subquery: bool = False
+    correlated_subqueries: list[dict[str, Any]] = Field(default_factory=list)
+    filter_predicates: list[dict[str, str]] = Field(default_factory=list)
+    order_by_columns: list[dict[str, str]] = Field(default_factory=list)
 
 
 class QueryValidateRequest(BaseModel):
@@ -146,3 +154,78 @@ class QueryRecommendationsResponse(BaseModel):
     recommendations: list[RecommendationItemResponse]
     diagnostics: dict[str, RuleDiagnosticResponse] = Field(default_factory=dict)
     total_count: int
+
+
+class AutocompleteSuggestionSchema(BaseModel):
+    """Single SQL keyword, table, or column autocomplete suggestion."""
+
+    token: str
+    kind: str
+    detail: str | None = None
+
+
+class SQLAutocompleteResponse(BaseModel):
+    """Prefix autocomplete suggestions isolated to the active workspace."""
+
+    prefix: str
+    workspace_id: uuid.UUID
+    suggestions: list[AutocompleteSuggestionSchema]
+
+
+class QueryHistoryItemSchema(BaseModel):
+    """Summary metadata row for an analyzed query in workspace history."""
+
+    query_run_id: uuid.UUID
+    connection_id: uuid.UUID
+    connection_name: str
+    sql_preview: str
+    normalized_sql: str | None = None
+    sql_fingerprint: str | None = None
+    status: str
+    explain_mode: str
+    planning_time_ms: float | None = None
+    execution_time_ms: float | None = None
+    total_cost: float | None = None
+    recommendation_count: int = 0
+    has_plan: bool = False
+    error_message: str | None = None
+    created_at: datetime
+    completed_at: datetime | None = None
+
+
+class TopSlowQueryItemSchema(BaseModel):
+    """Top-K slow query fingerprint entry produced by IndexedMinHeap."""
+
+    sql_fingerprint: str
+    score: float
+    metric_name: str
+    execution_time_ms: float | None = None
+    total_cost: float | None = None
+    occurrence_count: int
+    sample_sql_preview: str | None = None
+    latest_run_id: str | None = None
+
+
+class LatencySpikeAlertSchema(BaseModel):
+    """Latency spike detected over trailing workspace window via SlidingWindowLatencyDetector."""
+
+    sql_fingerprint: str
+    observed_latency_ms: float
+    baseline_median_ms: float | None = None
+    baseline_mean_ms: float | None = None
+    z_score: float | None = None
+    relative_ratio: float | None = None
+    reason: str
+
+
+class QueryHistoryResponse(BaseModel):
+    """Paginated workspace-isolated query history plus Top-K & sliding-window telemetry."""
+
+    workspace_id: uuid.UUID
+    items: list[QueryHistoryItemSchema]
+    total_count: int
+    page: int
+    page_size: int
+    total_pages: int
+    top_slow_queries: list[TopSlowQueryItemSchema] = Field(default_factory=list)
+    latency_spikes: list[LatencySpikeAlertSchema] = Field(default_factory=list)

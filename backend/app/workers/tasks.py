@@ -8,14 +8,14 @@ from typing import Any
 
 import psycopg
 from analyzer.execution_plan.plan_parser import PlanParseError, parse_explain_json
-from analyzer.optimizer.models import IndexDefinition, TableStatistics
+from analyzer.optimizer.models import FingerprintStatistics, IndexDefinition, TableStatistics
 from analyzer.optimizer.recommendation_engine import RecommendationEngine
 from analyzer.optimizer.rules.base import parse_index_columns_from_def
 from analyzer.parser.fingerprint import FingerprintError, fingerprint_sql
 from analyzer.parser.sql_parser import validate_sql
 from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from app.core.config import Settings, get_settings
 from app.core.database import get_sync_app_session
@@ -24,6 +24,7 @@ from app.models.connection import DBConnection
 from app.models.query_plan import QueryPlan
 from app.models.query_run import QueryRun
 from app.models.recommendation import Recommendation
+from app.services.cache_service import get_cache_service
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -142,13 +143,105 @@ def _execute_demo_explain_json(
 
 
 def _mark_run_failed(query_run_uuid: uuid.UUID, status_value: str, message: str) -> None:
+    ws_id: uuid.UUID | None = None
     with get_sync_app_session() as session:
         run = session.scalar(select(QueryRun).where(QueryRun.id == query_run_uuid))
         if run is None:
             return
+        ws_id = run.workspace_id
         run.status = status_value
         run.error_message = message
         run.completed_at = datetime.now(UTC)
+    if ws_id is not None:
+        get_cache_service().invalidate_query_run_sync(
+            get_settings().redis_url,
+            workspace_id=ws_id,
+            query_run_id=query_run_uuid,
+        )
+
+
+def _load_workspace_fingerprint_stats(
+    workspace_id: uuid.UUID,
+    sql_fingerprint: str | None,
+    *,
+    current_run_id: uuid.UUID,
+    current_total_cost: float,
+    current_execution_time_ms: float | None,
+    current_planning_time_ms: float | None,
+) -> FingerprintStatistics | None:
+    """Aggregate workspace-scoped historical cost and runtime metrics for a SQL fingerprint."""
+    if not sql_fingerprint:
+        return None
+
+    prior_count = 0
+    prior_avg_cost: float | None = None
+    prior_max_cost: float | None = None
+    prior_avg_exec: float | None = None
+    prior_max_exec: float | None = None
+    prior_avg_plan: float | None = None
+
+    with get_sync_app_session() as session:
+        res = session.execute(
+            select(
+                func.count(QueryRun.id),
+                func.avg(QueryRun.total_cost),
+                func.max(QueryRun.total_cost),
+                func.avg(QueryRun.execution_time_ms),
+                func.max(QueryRun.execution_time_ms),
+                func.avg(QueryRun.planning_time_ms),
+            ).where(
+                QueryRun.workspace_id == workspace_id,
+                QueryRun.sql_fingerprint == sql_fingerprint,
+                QueryRun.status == "completed",
+                QueryRun.id != current_run_id,
+            )
+        )
+        if res is not None:
+            row = res.first()
+            if row is not None:
+                prior_count = int(row[0] or 0)
+                prior_avg_cost = float(row[1]) if row[1] is not None else None
+                prior_max_cost = float(row[2]) if row[2] is not None else None
+                prior_avg_exec = float(row[3]) if row[3] is not None else None
+                prior_max_exec = float(row[4]) if row[4] is not None else None
+                prior_avg_plan = float(row[5]) if row[5] is not None else None
+
+    total_count = prior_count + 1
+    avg_cost = (
+        ((prior_avg_cost * prior_count) + current_total_cost) / total_count
+        if prior_avg_cost is not None
+        else current_total_cost
+    )
+    max_cost = (
+        max(prior_max_cost, current_total_cost)
+        if prior_max_cost is not None
+        else current_total_cost
+    )
+
+    if prior_avg_exec is not None and current_execution_time_ms is not None:
+        avg_exec: float | None = (
+            (prior_avg_exec * prior_count) + current_execution_time_ms
+        ) / total_count
+    else:
+        avg_exec = (
+            current_execution_time_ms if current_execution_time_ms is not None else prior_avg_exec
+        )
+
+    exec_candidates = [v for v in (prior_max_exec, current_execution_time_ms) if v is not None]
+    max_exec = max(exec_candidates) if exec_candidates else None
+
+    plan_candidates = [v for v in (prior_avg_plan, current_planning_time_ms) if v is not None]
+    avg_plan = sum(plan_candidates) / len(plan_candidates) if plan_candidates else None
+
+    return FingerprintStatistics(
+        sql_fingerprint=sql_fingerprint,
+        execution_count=total_count,
+        avg_total_cost=avg_cost,
+        max_total_cost=max_cost,
+        avg_execution_time_ms=avg_exec,
+        max_execution_time_ms=max_exec,
+        avg_planning_time_ms=avg_plan,
+    )
 
 
 @celery_app.task(
@@ -185,6 +278,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
             return {"status": "failed", "query_run_id": query_run_id}
 
         raw_sql = query_run.raw_sql
+        workspace_id = query_run.workspace_id
         query_run.status = "running"
         query_run.started_at = query_run.started_at or datetime.now(UTC)
         query_run.error_message = None
@@ -211,11 +305,20 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
             tables=tables,
         )
         parsed = parse_explain_json(raw_plan)
+        fp_stats = _load_workspace_fingerprint_stats(
+            workspace_id,
+            sql_fp,
+            current_run_id=run_uuid,
+            current_total_cost=parsed.metrics.total_cost,
+            current_execution_time_ms=parsed.metrics.execution_time_ms,
+            current_planning_time_ms=parsed.metrics.planning_time_ms,
+        )
         rec_batch = RecommendationEngine().analyze(
             parsed,
             validation.metadata,
             table_stats=table_stats,
             index_metadata=index_metadata,
+            fingerprint_stats=fp_stats,
         )
     except psycopg.errors.QueryCanceled:
         msg = "Query planning exceeded configured statement or lock timeout."
@@ -327,6 +430,12 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
         query_run.total_cost = parsed.metrics.total_cost
         query_run.completed_at = datetime.now(UTC)
         query_run.error_message = None
+
+    get_cache_service().invalidate_query_run_sync(
+        settings.redis_url,
+        workspace_id=workspace_id,
+        query_run_id=run_uuid,
+    )
 
     return {
         "status": "completed",

@@ -1,9 +1,15 @@
 import { GitBranch, Loader2 } from "lucide-react";
+import { lazy, Suspense } from "react";
 import { Link } from "react-router-dom";
 import { EmptyState } from "../components/common/EmptyState";
-import { ExecutionPlanTreeViewer } from "../components/execution-plan/ExecutionPlanTreeViewer";
 import { useExecutionPlan, useJobStatus } from "../hooks/useQueryAnalysis";
 import { useWorkspaceStore } from "../stores/workspaceStore";
+
+const ExecutionPlanTreeViewer = lazy(() =>
+  import("../components/execution-plan/ExecutionPlanTreeViewer").then((m) => ({
+    default: m.ExecutionPlanTreeViewer,
+  })),
+);
 
 export function ExecutionPlanPage() {
   const { activeJobId, selectedPlanNodeId, setSelectedPlanNodeId } = useWorkspaceStore();
@@ -34,11 +40,19 @@ export function ExecutionPlanPage() {
           Loading execution plan...
         </div>
       ) : planQuery.data ? (
-        <ExecutionPlanTreeViewer
-          plan={planQuery.data}
-          selectedNodeId={selectedPlanNodeId}
-          onSelectNode={setSelectedPlanNodeId}
-        />
+        <Suspense
+          fallback={
+            <div className="flex h-[520px] items-center justify-center rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] text-xs text-[var(--ql-text-muted)]">
+              Loading execution plan visualizer...
+            </div>
+          }
+        >
+          <ExecutionPlanTreeViewer
+            plan={planQuery.data}
+            selectedNodeId={selectedPlanNodeId}
+            onSelectNode={setSelectedPlanNodeId}
+          />
+        </Suspense>
       ) : (
         <EmptyState
           icon={GitBranch}

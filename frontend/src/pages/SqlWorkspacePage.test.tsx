@@ -318,7 +318,11 @@ describe("SqlWorkspacePage", () => {
     renderWorkspace();
 
     await waitFor(() => {
-      expect(screen.getByText(/Controlled Demo DB/)).toBeInTheDocument();
+      expect(screen.getByLabelText("SQL Editor")).toBeInTheDocument();
+      expect(
+        (screen.getByRole("combobox", { name: /Target Database Connection/i }) as HTMLSelectElement)
+          .value,
+      ).toBe("00000000-0000-4000-8000-000000000003");
     });
 
     await user.click(screen.getByRole("button", { name: /Validate/i }));
@@ -329,6 +333,7 @@ describe("SqlWorkspacePage", () => {
     await user.click(screen.getByRole("button", { name: /Analyze/i }));
     await waitFor(() => {
       expect(screen.getByTestId("react-flow-mock")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Recommendations \(1\)/i })).toBeInTheDocument();
     });
 
     // Click Seq Scan node and confirm side inspector updates

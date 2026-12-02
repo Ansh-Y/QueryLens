@@ -14,7 +14,13 @@ Hotspot Scoring Assumptions:
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from analyzer.execution_plan.plan_tree import ExecutionPlanNode, iter_preorder
+from analyzer.execution_plan.plan_tree import (
+    ExecutionPlanNode,
+    ExpensiveBranch,
+    SubtreeMetrics,
+    compute_subtree_metrics,
+    iter_preorder,
+)
 
 _INDEX_SCAN_TYPES = frozenset({"Index Scan", "Index Only Scan", "Bitmap Index Scan"})
 _AGGREGATE_NODE_TYPES = frozenset({"Aggregate", "HashAggregate", "GroupAggregate"})
@@ -97,6 +103,8 @@ class PlanSummaryMetrics:
     cost_distribution: list[NodeCostDistributionEntry] = field(default_factory=list)
     sort_operations: list[SortOperationDetail] = field(default_factory=list)
     join_operations: list[JoinOperationDetail] = field(default_factory=list)
+    subtree_metrics: dict[str, SubtreeMetrics] = field(default_factory=dict)
+    expensive_branches: list[ExpensiveBranch] = field(default_factory=list)
     scoring_basis: str = "planner_cost_estimate"
 
     def to_dict(self) -> dict[str, Any]:
@@ -290,6 +298,8 @@ def compute_plan_metrics(
                 )
             )
 
+    subtree_metrics, expensive_branches = compute_subtree_metrics(root)
+
     return PlanSummaryMetrics(
         node_count=node_count,
         max_depth=max_depth,
@@ -311,5 +321,7 @@ def compute_plan_metrics(
         cost_distribution=cost_distribution,
         sort_operations=sort_operations,
         join_operations=join_operations,
+        subtree_metrics=subtree_metrics,
+        expensive_branches=expensive_branches,
         scoring_basis=scoring_basis,
     )

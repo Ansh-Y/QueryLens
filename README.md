@@ -2,9 +2,9 @@
 
 **SQL Performance Analyzer & Database Optimization Platform**
 
-QueryLens helps developers diagnose slow PostgreSQL queries by parsing SQL ASTs with `pglast`, normalizing query structures to SHA-256 fingerprints, executing controlled `EXPLAIN` plans asynchronously via Celery and Redis, visualizing execution trees with React Flow, and generating deterministic, evidence-backed optimization recommendations.
+QueryLens helps developers diagnose slow PostgreSQL queries by parsing SQL ASTs with `pglast`, normalizing query structures to SHA-256 fingerprints, executing controlled `EXPLAIN` plans asynchronously via Celery and Redis, visualizing execution trees with React Flow, running custom DSA telemetry engines, and generating deterministic, evidence-backed optimization recommendations (`R1`–`R10`).
 
-> **Current Milestone:** Phase 3 Complete (SQL Fingerprinting, Execution Plan Hotspot Analysis, Deterministic Optimization Rules R1–R5, Recommendation Persistence & API, Interactive Monaco + React Flow + Recommendations UI, and Verified PostgreSQL E2E Pipeline).
+> **Current Milestone:** Phase 4 Complete (Optimization Rules R6–R10, Custom DSAs [O(1) LRU Cache, O(log K) Indexed Min-Heap Top-K, Workspace-Isolated Trie Autocomplete, Post-Order Plan Traversal, Sliding-Window Latency Spike Detector], Two-Tier Redis Caching & Invalidation, Query History, Saved Queries CRUD, Before/After Benchmarking API, Route/Vendor Code Splitting, Locust Load Testing, and >=89% Backend Coverage).
 
 ---
 
@@ -29,17 +29,23 @@ For full details, see:
 
 ---
 
-## Key Implemented Features (Phases 1–3)
+## Key Implemented Features (Phases 1–4)
 
-- **PostgreSQL AST Validation & Fingerprinting (`analyzer/parser/`)**: `pglast`-based single-statement read-only `SELECT` validator rejecting DML/DDL/transactions/writeable CTEs/locks/unsafe functions, plus AST literal normalization and SHA-256 structural fingerprinting.
-- **Execution Plan Tree & Hotspot Scoring (`analyzer/execution_plan/`)**: Parses PostgreSQL `EXPLAIN (FORMAT JSON)` into positioned React Flow graphs, cost distributions, sort/join summaries, and documented hotspot scores.
-- **Deterministic Rule Engine R1–R5 (`analyzer/optimizer/`)**:
-  - `R1`: Selective sequential scan indexing opportunities (checks table size, selectivity, and existing indexes)
+- **PostgreSQL AST Validation & Fingerprinting (`analyzer/parser/`)**: `pglast`-based single-statement read-only `SELECT` validator rejecting DML/DDL/transactions/writeable CTEs/locks/unsafe functions, plus AST literal normalization, scope-aware correlation/predicate extraction, and SHA-256 structural fingerprinting.
+- **Execution Plan Tree, Subtree Traversal & Hotspot Scoring (`analyzer/execution_plan/`)**: Parses PostgreSQL `EXPLAIN (FORMAT JSON)` into positioned React Flow graphs with O(V) post-order subtree metrics, expensive branch detection, cost distributions, sort/join summaries, and documented hotspot scores.
+- **Deterministic Rule Engine R1–R10 (`analyzer/optimizer/`)**:
+  - `R1`: Selective sequential scan indexing opportunities
   - `R2`: Expensive sort operations and ordered index considerations
-  - `R3`: Estimated vs. actual row cardinality mismatch (explicitly marks `insufficient_evidence` when runtime metrics are absent)
+  - `R3`: Estimated vs. actual row cardinality mismatch
   - `R4`: Potentially inefficient nested-loop joins
-  - `R5`: High shared buffer reads (explicitly marks `insufficient_evidence` when buffer metrics are absent)
-- **Asynchronous Backend & Frontend Workspace**: FastAPI REST endpoints (`/connections`, `/queries/validate`, `/queries/analyze`, `/queries/jobs/{id}`, `/queries/{id}/plan`, `/queries/{id}/recommendations`), Celery worker with read-only connection enforcement, and React Workspace with Monaco Editor, React Flow node inspector, and filterable Recommendations UI.
+  - `R5`: High shared buffer reads
+  - `R6`: Repeated expensive query fingerprints (combines workspace run frequency with cost/runtime; ignores frequent cheap queries)
+  - `R7`: `SELECT *` / `alias.*` wildcard projections (ignoring `COUNT(*)` and `EXISTS (SELECT * ...)`)
+  - `R8`: AST- & plan-verified correlated subqueries (respecting PG Semi/Anti join decorrelation; warns against blind joins)
+  - `R9`: Large `OFFSET` pagination with keyset/cursor alternatives
+  - `R10`: Unsuitable index design (redundant/prefix indexes, mismatched column order, missing composite extensions without auto-DDL)
+- **Custom Data Structures (`analyzer/algorithms/`)**: Hash-Map + Doubly Linked List `LRUCache` O(1), `IndexedMinHeap` / `TopKSlowQueries` O(log K), workspace-isolated `SQLAutocompleteTrie` O(L), `compute_subtree_metrics` post-order tree analysis O(V), and statistical `SlidingWindowLatencyDetector`.
+- **Two-Tier Redis Caching, History, Saved Queries & Benchmarking**: FastAPI REST endpoints for `/connections`, `/queries/validate`, `/queries/analyze`, `/queries/jobs/{id}`, `/queries/{id}/plan`, `/queries/{id}/recommendations`, `/queries/history`, `/queries/autocomplete`, `/saved-queries`, `/benchmarks`, and `/health/cache`; Celery worker + graceful Redis L2 / LRU L1 fallback; and lazy-split React Workspace, History, Saved Queries, Execution Plan Explorer, and Benchmarks UI.
 
 ---
 
@@ -69,4 +75,6 @@ For full details, see:
 - `make lint` — Run Ruff lint/format checks, Mypy (`backend/app`, `analyzer`), ESLint, and TypeScript (`tsc -b`)
 - `make test` — Run `analyzer/tests`, `backend/tests` (with coverage), and `frontend` Vitest suite
 - `make test-integration` — Run real PostgreSQL + Redis + Celery E2E integration tests against Docker Compose
-- `.venv/bin/python infrastructure/scripts/benchmark_phase3.py` — Run Phase 3 analyzer micro-benchmarks against `querylens_demo`
+- `.venv/bin/python infrastructure/scripts/benchmark_phase3.py` — Run analyzer rule micro-benchmarks against `querylens_demo`
+- `PYTHONPATH=. .venv/bin/python infrastructure/scripts/benchmark_dsa.py` — Compare custom DSA implementations against naive baselines
+- `.venv/bin/locust -f infrastructure/load-tests/locustfile.py --host http://localhost:8000 --users 12 --spawn-rate 6 --run-time 20s --headless` — Run controlled Locust load tests against live API containers

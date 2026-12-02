@@ -44,6 +44,14 @@ export function NodeInspectorPanel({ node }: NodeInspectorPanelProps) {
           value={node.cost_share_pct !== undefined ? `${node.cost_share_pct.toFixed(1)}%` : null}
         />
         <MetricRow
+          label="Subtree Cost Share"
+          value={
+            node.subtree_cost_share_pct !== undefined
+              ? `${node.subtree_cost_share_pct.toFixed(1)}% (${node.subtree_node_count ?? 1} nodes)`
+              : null
+          }
+        />
+        <MetricRow
           label="Hotspot Score"
           value={node.hotspot_score !== undefined ? node.hotspot_score.toFixed(3) : null}
         />

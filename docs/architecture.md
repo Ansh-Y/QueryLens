@@ -81,6 +81,19 @@ QueryLens is a SQL Performance Analyzer and Database Optimization Platform desig
 - `backend/`: FastAPI API, SQLAlchemy 2.x models, Alembic migrations, Celery workers.
 - `analyzer/`: Standalone SQL parser (`pglast`), fingerprinter, plan tree builder, custom DSA modules, and deterministic optimization rule engine.
 - `database/`: Target demo DB schema DDL, deterministic seed generators, target DB migration notes, and sample SQL workload.
-- `infrastructure/`: Dockerfiles, Nginx reverse proxy config, and service wait/init scripts.
+- `infrastructure/`: Dockerfiles, Nginx reverse proxy config, DSA/Phase-3 benchmark scripts, Locust load tests, and service wait/init scripts.
 - `docs/`: Technical architecture, database design, security model, API documentation, implementation plan, and benchmarks.
 - `.github/workflows/`: Modular CI workflows for backend, frontend, integration, Docker builds, and dependency security checks.
+
+## Two-Tier Caching & DSA Pipeline Architecture (Phase 4)
+
+- **Cache Service (`backend/app/services/cache_service.py`)**:
+  - **L1 In-Process LRU (`LRUCache`, O(1) Hash Map + Doubly Linked List, capacity=256)**: Fast in-memory read-through layer with local TTL expiration (`10s` degraded TTL when Redis is down) so single-process bursts avoid network round-trips.
+  - **L2 Distributed Redis**: JSON payloads stored strictly under workspace-prefixed keys (`ql:v1:ws:{workspace_id}:{namespace}:{item_key}`) with explicit TTLs (`validate=600s`, `plan=300s`, `recs=300s`, `benchmarks=60s`, `history=30s`).
+  - **Generation-Token Invalidation**: List caches (`history`, `benchmarks`) embed monotonic per-workspace generation counters (`ql:v1:ws:{ws_id}:gen:{namespace}`), incremented atomically on job submission, benchmark creation, or Celery worker completion/failure without O(N) `KEYS` scans.
+  - **Graceful Degradation**: All Redis exceptions are caught cleanly, incrementing `redis_errors` metrics while falling back transparently to L1/PostgreSQL.
+- **Custom DSA Integrations (`analyzer/algorithms/`, `analyzer/execution_plan/`)**:
+  - `IndexedMinHeap` + `TopKSlowQueries` rank recurring expensive fingerprints across history telemetry in O(log K) per update.
+  - `SQLAutocompleteTrie` delivers O(L) prefix completions scoped strictly to authorized workspace catalog objects.
+  - `compute_subtree_metrics` executes a single O(V) post-order traversal to compute subtree cost shares and highlight expensive branches in React Flow.
+  - `SlidingWindowLatencyDetector` evaluates rolling Z-score + Modified Z-score spikes per `(workspace_id, sql_fingerprint)`.

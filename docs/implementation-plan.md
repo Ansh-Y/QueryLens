@@ -34,17 +34,17 @@
 - Implement independent deterministic Optimization Rules R1–R5 (`analyzer/optimizer/rules/`), relevance scoring, and deduplication (`analyzer/optimizer/recommendation_engine.py`, `scoring.py`) with unit tests for every rule.
 - Persist recommendations from the Celery pipeline, expose `GET /api/v1/queries/{id}/recommendations` with workspace isolation enforcement, integrate React Recommendations UI + filters, and record analyzer micro-benchmarks in `docs/benchmarks.md`.
 
-### Phase 4: Advanced Engineering, DSA & Benchmarking
-- Complete Optimization Rules R6–R10.
-- Implement custom DSA modules from scratch with complexity docs and edge-case tests:
-  - `LRUCache` (Hash Map + Doubly Linked List, O(1))
-  - `TopKSlowQueries` (Min-Heap, O(N log K))
-  - `SQLAutocompleteTrie` (Trie, O(L))
-  - `PlanDependencyTree` (Tree traversal & metric aggregation, O(V))
-  - `LatencySpikeDetector` (Sliding Window)
-- Integrate Redis distributed caching + local LRU cache, query history pagination, and before/after benchmark comparison workflows.
-- Implement Celery retries with exponential backoff, idempotency keys, and worker health monitoring.
-- Build deterministic PostgreSQL benchmark dataset (`100k` orders, `50k` customers, `500k` order items, `20k` products) and 20+ benchmark queries; record real metrics in `docs/benchmarks.md`.
+### Phase 4: Advanced Engineering, DSA & Benchmarking (Completed)
+- Implement Optimization Rules R6–R10 (`R6` Repeated Expensive Fingerprints, `R7` `SELECT *`, `R8` Correlated Subqueries, `R9` Large `OFFSET`, `R10` Unsuitable Index Design) backed by AST scope/predicate extraction and workspace fingerprint telemetry.
+- Implement custom DSA modules from scratch (`analyzer/algorithms/`) and execution-plan traversal extensions with complexity docs, edge-case unit tests, and benchmark comparisons (`infrastructure/scripts/benchmark_dsa.py`):
+  - `LRUCache` (Hash Map + Sentinel Doubly Linked List, O(1))
+  - `IndexedMinHeap` & `TopKSlowQueries` (O(log K) insertion & in-place duplicate updates)
+  - `SQLAutocompleteTrie` (O(L) case-normalized prefix lookup with strict workspace scoping)
+  - `compute_subtree_metrics` (O(V) post-order subtree aggregation & expensive branch detection)
+  - `SlidingWindowLatencyDetector` (Rolling Z-score + Modified Z-score statistical spike detector per workspace/fingerprint)
+- Implement two-tier workspace-isolated `CacheService` (L1 LRU + Redis L2, explicit TTLs, generation-counter list invalidation, worker completion/failure invalidation, hit/miss telemetry `/health/cache`, graceful Redis outage fallback).
+- Implement workspace-isolated `GET /api/v1/queries/history`, `GET /api/v1/queries/autocomplete`, `/api/v1/saved-queries` CRUD, and `/api/v1/benchmarks` (planner-only `EXPLAIN` default + gated `EXPLAIN ANALYZE` safety checks), plus matching React pages and Monaco autocomplete integration.
+- Optimize frontend production bundle via route-level `React.lazy` splitting and Vite/Rolldown vendor chunks (`88.58 kB` entry JS chunk, zero >500 kB chunks), raise backend unit coverage to >=85%, and run controlled Locust API load testing (`docs/benchmarks.md`).
 
 ### Phase 5: Production Security, Auth & Full QA
 - Implement JWT auth (`/auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`, `/users/me`) and workspace RBAC (`/workspaces`, `/connections`).

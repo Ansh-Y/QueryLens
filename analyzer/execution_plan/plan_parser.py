@@ -159,7 +159,9 @@ def parse_explain_json(raw_payload: Any) -> ParsedExecutionPlan:
         execution_time_ms=execution_time_ms,
     )
     react_flow = to_react_flow_graph(
-        root, expensive_node_ids=set(metrics.expensive_node_ids)
+        root,
+        expensive_node_ids=set(metrics.expensive_node_ids),
+        subtree_metrics=metrics.subtree_metrics,
     )
 
     normalized_tree_json: dict[str, Any] = {

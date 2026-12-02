@@ -104,7 +104,11 @@ def find_nearest_relation_node(node: ExecutionPlanNode) -> ExecutionPlanNode | N
 
 def parse_index_columns_from_def(index_def: str) -> list[str]:
     """Extract ordered column names from a PostgreSQL pg_get_indexdef CREATE INDEX statement."""
-    match = re.search(r"\(([^)]+)\)\s*(?:WHERE|$)", index_def, flags=re.IGNORECASE)
+    match = re.search(
+        r"\(([^)]+)\)\s*(?:INCLUDE|WITH|TABLESPACE|WHERE|$)",
+        index_def,
+        flags=re.IGNORECASE,
+    )
     if not match:
         return []
     raw_cols = match.group(1).split(",")
@@ -114,3 +118,50 @@ def parse_index_columns_from_def(index_def: str) -> list[str]:
         if token:
             parsed.append(token)
     return parsed
+
+
+def extract_index_method_and_predicate(index_def: str) -> tuple[str, str | None]:
+    """Extract PostgreSQL index access method (btree, gin, etc.) and partial WHERE clause."""
+    method_match = re.search(
+        r"\bUSING\s+([a-zA-Z0-9_]+)\b", index_def, flags=re.IGNORECASE
+    )
+    method = method_match.group(1).lower() if method_match else "btree"
+    where_match = re.search(r"\)\s*WHERE\s+(.+)$", index_def, flags=re.IGNORECASE)
+    predicate = (
+        re.sub(r"\s+", " ", where_match.group(1)).strip().lower()
+        if where_match
+        else None
+    )
+    return method, predicate
+
+
+def split_equality_and_range_columns(
+    expression: str | None,
+    *,
+    relation_name: str | None = None,
+    alias: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Heuristically classify equality vs range predicate columns from EXPLAIN condition strings."""
+    if not expression:
+        return [], []
+    eq_cols: list[str] = []
+    range_cols: list[str] = []
+    # Split on top-level AND clauses for lightweight classification of PG EXPLAIN filters.
+    clauses = re.split(r"\s+AND\s+", expression, flags=re.IGNORECASE)
+    for clause in clauses:
+        cols = extract_condition_columns(
+            clause,
+            relation_name=relation_name,
+            alias=alias,
+        )
+        if not cols:
+            continue
+        if re.search(r"(?:>=|<=|(?<![!<>])>(?!=)|(?<![!<>])<(?!=))", clause):
+            for c in cols:
+                if c not in range_cols:
+                    range_cols.append(c)
+        elif re.search(r"(?:(?<![!<>])=(?!=)|\bANY\s*\()", clause, flags=re.IGNORECASE):
+            for c in cols:
+                if c not in eq_cols:
+                    eq_cols.append(c)
+    return eq_cols, range_cols

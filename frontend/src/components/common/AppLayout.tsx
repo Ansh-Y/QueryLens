@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bookmark,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -26,6 +27,7 @@ const NAV_ITEMS = [
   { to: "/plans", label: "Execution Plan", icon: GitBranch },
   { to: "/recommendations", label: "Recommendations", icon: Lightbulb },
   { to: "/history", label: "Query History", icon: History },
+  { to: "/saved-queries", label: "Saved Queries", icon: Bookmark },
   { to: "/benchmarks", label: "Benchmarks", icon: Gauge },
   { to: "/connections", label: "Connections", icon: Database },
   { to: "/settings", label: "Settings", icon: Settings },

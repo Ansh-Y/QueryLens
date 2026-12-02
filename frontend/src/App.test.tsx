@@ -26,7 +26,7 @@ describe("QueryLens App Shell", () => {
     render(<App />);
 
     expect(screen.getByText("QueryLens")).toBeInTheDocument();
-    expect(screen.getByText("Overview Dashboard")).toBeInTheDocument();
+    expect(await screen.findByText("Overview Dashboard")).toBeInTheDocument();
 
     await waitFor(() => {
       expect(screen.getByText("All Systems Ready")).toBeInTheDocument();

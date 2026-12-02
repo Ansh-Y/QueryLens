@@ -230,6 +230,14 @@ class ParsedSQLMetadata:
     has_aggregation: bool = False
     has_distinct: bool = False
     has_limit: bool = False
+    select_star_count: int = 0
+    select_star_targets: list[str] = field(default_factory=list)
+    has_offset: bool = False
+    offset_value: int | None = None
+    has_correlated_subquery: bool = False
+    correlated_subqueries: list[dict[str, Any]] = field(default_factory=list)
+    filter_predicates: list[dict[str, str]] = field(default_factory=list)
+    order_by_columns: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -450,6 +458,14 @@ def validate_sql(sql: str, max_length: int = 20000) -> SQLValidationResult:
         has_aggregation=details.has_aggregation,
         has_distinct=details.has_distinct,
         has_limit=details.has_limit,
+        select_star_count=details.select_star_count,
+        select_star_targets=details.select_star_targets,
+        has_offset=details.has_offset,
+        offset_value=details.offset_value,
+        has_correlated_subquery=details.has_correlated_subquery,
+        correlated_subqueries=details.correlated_subqueries,
+        filter_predicates=details.filter_predicates,
+        order_by_columns=details.order_by_columns,
     )
 
     return SQLValidationResult(

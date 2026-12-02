@@ -1,10 +1,17 @@
 import { AlertCircle, CheckCircle2, Code2, Loader2, Play, ShieldCheck } from "lucide-react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { EmptyState } from "../components/common/EmptyState";
 import { StatusBadge } from "../components/common/StatusBadge";
-import { SqlMonacoEditor } from "../components/editor/SqlMonacoEditor";
-import { ExecutionPlanTreeViewer } from "../components/execution-plan/ExecutionPlanTreeViewer";
 import { RecommendationsList } from "../components/recommendations/RecommendationsList";
+
+const SqlMonacoEditor = lazy(() =>
+  import("../components/editor/SqlMonacoEditor").then((m) => ({ default: m.SqlMonacoEditor })),
+);
+const ExecutionPlanTreeViewer = lazy(() =>
+  import("../components/execution-plan/ExecutionPlanTreeViewer").then((m) => ({
+    default: m.ExecutionPlanTreeViewer,
+  })),
+);
 import {
   useAnalyzeQuery,
   useConnections,
@@ -107,19 +114,13 @@ export function SqlWorkspacePage() {
   const [activeTab, setActiveTab] = useState<"tree" | "recommendations" | "json">("tree");
 
   const connectionsQuery = useConnections();
+  const effectiveConnectionId = selectedConnectionId ?? connectionsQuery.data?.[0]?.id ?? null;
   const validateMutation = useValidateQuery();
   const analyzeMutation = useAnalyzeQuery();
   const jobQuery = useJobStatus(activeJobId);
   const isCompleted = jobQuery.data?.status === "completed";
   const planQuery = useExecutionPlan(activeJobId, isCompleted);
   const recsQuery = useRecommendations(activeJobId, isCompleted);
-
-  useEffect(() => {
-    const firstConnection = connectionsQuery.data?.[0];
-    if (firstConnection && !selectedConnectionId) {
-      setSelectedConnectionId(firstConnection.id);
-    }
-  }, [connectionsQuery.data, selectedConnectionId, setSelectedConnectionId]);
 
   const handleValidate = () => {
     validateMutation.mutate(sql);
@@ -130,7 +131,7 @@ export function SqlWorkspacePage() {
     analyzeMutation.mutate(
       {
         sql,
-        connection_id: selectedConnectionId,
+        connection_id: effectiveConnectionId,
       },
       {
         onSuccess: (response) => {
@@ -163,7 +164,7 @@ export function SqlWorkspacePage() {
             <span>Target DB</span>
             <select
               aria-label="Target Database Connection"
-              value={selectedConnectionId ?? ""}
+              value={effectiveConnectionId ?? ""}
               onChange={(e) => setSelectedConnectionId(e.target.value || null)}
               className="rounded-md border border-[var(--ql-border)] bg-[var(--ql-surface)] px-2.5 py-1.5 text-xs text-[var(--ql-text)] focus:border-sky-500 focus:outline-none"
             >
@@ -221,7 +222,20 @@ export function SqlWorkspacePage() {
         ))}
       </div>
 
-      <SqlMonacoEditor value={sql} onChange={setSql} onRunShortcut={handleAnalyze} />
+      <Suspense
+        fallback={
+          <div className="flex h-[260px] items-center justify-center rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] font-mono text-xs text-[var(--ql-text-muted)]">
+            Loading SQL editor...
+          </div>
+        }
+      >
+        <SqlMonacoEditor
+          value={sql}
+          onChange={setSql}
+          onRunShortcut={handleAnalyze}
+          connectionId={effectiveConnectionId}
+        />
+      </Suspense>
 
       {validateMutation.isError && (
         <div className="flex items-start gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-300">
@@ -391,11 +405,19 @@ export function SqlWorkspacePage() {
           </div>
 
           {activeTab === "tree" ? (
-            <ExecutionPlanTreeViewer
-              plan={planQuery.data}
-              selectedNodeId={selectedPlanNodeId}
-              onSelectNode={setSelectedPlanNodeId}
-            />
+            <Suspense
+              fallback={
+                <div className="flex h-[520px] items-center justify-center rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] font-mono text-xs text-[var(--ql-text-muted)]">
+                  Loading execution plan visualizer...
+                </div>
+              }
+            >
+              <ExecutionPlanTreeViewer
+                plan={planQuery.data}
+                selectedNodeId={selectedPlanNodeId}
+                onSelectNode={setSelectedPlanNodeId}
+              />
+            </Suspense>
           ) : activeTab === "recommendations" ? (
             recsQuery.isLoading ? (
               <div className="flex items-center justify-center rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] py-12 text-xs text-[var(--ql-text-muted)]">

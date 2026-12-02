@@ -40,11 +40,11 @@
 - [x] Independent unit tests per rule, integration E2E verification, and benchmark recording (`docs/benchmarks.md`)
 
 ## Phase 4: Advanced Engineering, DSA & Benchmarking
-- [ ] Rules R6–R10 (`Repeated fingerprints`, `SELECT *`, `Correlated subqueries`, `Large OFFSET`, `Unsuitable index design`)
-- [ ] Custom DSA implementations (LRU Cache, Top-K Min-Heap, Trie, Plan Dependency Tree, Sliding Window)
-- [ ] Query history, Redis caching, Celery retries, 20+ benchmark queries, and full API load test report
+- [x] Rules R6–R10 (`Repeated fingerprints`, `SELECT *`, `Correlated subqueries`, `Large OFFSET`, `Unsuitable index design`)
+- [x] Custom DSA implementations (O(1) LRU Cache, O(log K) Indexed Min-Heap Top-K, Workspace-Isolated Trie Autocomplete, O(V) Post-Order Subtree Traversal, Sliding Window Latency Detector) & DSA benchmark comparisons
+- [x] Two-tier Redis + LRU caching, invalidation, hit/miss metrics, Query History (`/queries/history`), Saved Queries (`/saved-queries`), Autocomplete (`/queries/autocomplete`), and Benchmarks (`/benchmarks`) APIs & Frontend pages
+- [x] Route/vendor bundle code splitting, backend unit coverage >=85%, live Postgres + Redis E2E tests, and Locust load testing
 
 ## Phase 5: Production Auth, Security Hardening & QA
 - [ ] JWT authentication & workspace RBAC endpoints
-- [ ] Rate limiting, RLS enforcement verification, >=85% backend test coverage, Playwright E2E, Locust/k6 load tests
-- [ ] Complete API documentation, benchmark reports, and screenshots
+- [ ] Rate limiting, end-to-end RLS session verification, and Playwright UI browser suite

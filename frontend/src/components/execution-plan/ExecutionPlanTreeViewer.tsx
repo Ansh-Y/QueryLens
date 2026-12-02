@@ -46,8 +46,11 @@ export function ExecutionPlanTreeViewer({
         source: e.source,
         target: e.target,
         label: e.label,
-        animated: false,
-        style: { stroke: "#38bdf8", strokeWidth: 1.5 },
+        animated: Boolean(e.is_expensive_branch),
+        style: {
+          stroke: e.is_expensive_branch ? "#f59e0b" : "#38bdf8",
+          strokeWidth: e.is_expensive_branch ? 2.25 : 1.5,
+        },
         labelStyle: { fill: "#94a3b8", fontSize: 10 },
       })),
     [plan.normalized_tree_json.edges],

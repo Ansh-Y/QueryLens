@@ -20,6 +20,32 @@ export default defineConfig({
       },
     },
   },
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "vendor-react",
+              test: /node_modules[\\/](react|react-dom|react-router-dom|scheduler)[\\/]/,
+            },
+            {
+              name: "vendor-monaco",
+              test: /node_modules[\\/](@monaco-editor|monaco-editor)[\\/]/,
+            },
+            {
+              name: "vendor-reactflow",
+              test: /node_modules[\\/]@xyflow[\\/]/,
+            },
+            {
+              name: "vendor-recharts",
+              test: /node_modules[\\/](recharts|victory-vendor|d3-[^\\/]+)[\\/]/,
+            },
+          ],
+        },
+      },
+    },
+  },
   test: {
     environment: "jsdom",
     globals: true,

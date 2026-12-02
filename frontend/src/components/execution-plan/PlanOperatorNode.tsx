@@ -38,11 +38,18 @@ export function PlanOperatorNode({ data, selected }: NodeProps<PlanOperatorFlowN
         <span className={cn("rounded border px-2 py-0.5 text-[11px] font-semibold", accent)}>
           {data.node_type}
         </span>
-        {data.is_expensive && (
-          <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-rose-400">
-            Hotspot
-          </span>
-        )}
+        <div className="flex items-center gap-1">
+          {data.is_expensive_branch && !data.is_expensive && (
+            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-400">
+              Branch
+            </span>
+          )}
+          {data.is_expensive && (
+            <span className="rounded bg-rose-500/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-rose-400">
+              Hotspot
+            </span>
+          )}
+        </div>
       </div>
 
       <div className="mt-2 space-y-1 text-xs">

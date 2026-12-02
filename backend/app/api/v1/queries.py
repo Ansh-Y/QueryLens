@@ -1,8 +1,10 @@
 """SQL validation, async query analysis submission, job polling, plan, and recommendation APIs."""
 
 import uuid
+from datetime import datetime
+from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
@@ -10,30 +12,97 @@ from app.core.database import get_app_db
 from app.schemas.query import (
     QueryAnalyzeRequest,
     QueryAnalyzeResponse,
+    QueryHistoryResponse,
     QueryJobStatusResponse,
     QueryPlanResponse,
     QueryRecommendationsResponse,
     QueryValidateRequest,
     QueryValidateResponse,
+    SQLAutocompleteResponse,
 )
+from app.services.autocomplete_service import get_autocomplete_suggestions
 from app.services.query_service import (
     get_query_execution_plan,
+    get_query_history,
     get_query_job_status,
     get_query_recommendations,
     submit_query_analysis,
-    validate_sql_query,
+    validate_sql_query_cached,
 )
 
 router = APIRouter(prefix="/queries", tags=["queries"])
 
 
+@router.get(
+    "/history",
+    response_model=QueryHistoryResponse,
+    summary="List Workspace Query History",
+)
+async def query_history(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    status_filter: str | None = Query(default=None, alias="status"),
+    fingerprint: str | None = Query(default=None, min_length=4, max_length=64),
+    search: str | None = Query(default=None, max_length=200),
+    date_from: datetime | None = Query(default=None),
+    date_to: datetime | None = Query(default=None),
+    sort_by: Literal["created_at", "execution_time_ms", "total_cost", "planning_time_ms"] = Query(
+        default="created_at"
+    ),
+    sort_order: Literal["asc", "desc"] = Query(default="desc"),
+    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    session: AsyncSession = Depends(get_app_db),
+    settings: Settings = Depends(get_settings),
+) -> QueryHistoryResponse:
+    """List paginated workspace query history, Top-K slow queries, and latency spikes."""
+    return await get_query_history(
+        session,
+        settings=settings,
+        workspace_id=x_workspace_id,
+        status_filter=status_filter,
+        fingerprint=fingerprint,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/autocomplete",
+    response_model=SQLAutocompleteResponse,
+    summary="SQL Prefix Autocomplete",
+)
+async def autocomplete_sql(
+    prefix: str = Query(default="", max_length=64),
+    connection_id: uuid.UUID | None = Query(default=None),
+    limit: int = Query(default=15, ge=1, le=50),
+    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    session: AsyncSession = Depends(get_app_db),
+    settings: Settings = Depends(get_settings),
+) -> SQLAutocompleteResponse:
+    """Return workspace-isolated SQL keyword, table, and column prefix suggestions."""
+    return await get_autocomplete_suggestions(
+        session,
+        settings,
+        prefix=prefix,
+        workspace_id=x_workspace_id,
+        connection_id=connection_id,
+        limit=limit,
+    )
+
+
 @router.post("/validate", response_model=QueryValidateResponse, summary="Validate SQL Query")
 async def validate_query(
     payload: QueryValidateRequest,
+    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
     settings: Settings = Depends(get_settings),
 ) -> QueryValidateResponse:
     """Parse and validate a single read-only PostgreSQL SELECT query via pglast."""
-    return validate_sql_query(payload.sql, settings)
+    return await validate_sql_query_cached(payload.sql, settings, workspace_id=x_workspace_id)
 
 
 @router.post(
@@ -75,9 +144,12 @@ async def get_query_plan(
     id: uuid.UUID,
     x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
     session: AsyncSession = Depends(get_app_db),
+    settings: Settings = Depends(get_settings),
 ) -> QueryPlanResponse:
     """Return raw PostgreSQL EXPLAIN JSON and normalized React Flow tree for a completed run."""
-    return await get_query_execution_plan(session, id, workspace_id=x_workspace_id)
+    return await get_query_execution_plan(
+        session, id, workspace_id=x_workspace_id, settings=settings
+    )
 
 
 @router.get(
@@ -89,6 +161,9 @@ async def get_recommendations(
     id: uuid.UUID,
     x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
     session: AsyncSession = Depends(get_app_db),
+    settings: Settings = Depends(get_settings),
 ) -> QueryRecommendationsResponse:
     """Return persisted evidence-backed optimization recommendations for a query run."""
-    return await get_query_recommendations(session, id, workspace_id=x_workspace_id)
+    return await get_query_recommendations(
+        session, id, workspace_id=x_workspace_id, settings=settings
+    )

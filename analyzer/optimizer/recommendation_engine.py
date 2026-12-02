@@ -4,6 +4,7 @@ from collections.abc import Sequence
 
 from analyzer.execution_plan.plan_parser import ParsedExecutionPlan
 from analyzer.optimizer.models import (
+    FingerprintStatistics,
     IndexDefinition,
     OptimizationContext,
     RecommendationBatchResult,
@@ -16,6 +17,11 @@ from analyzer.optimizer.rules import (
     RuleR3CardinalityMismatch,
     RuleR4NestedLoopJoin,
     RuleR5HighBufferReads,
+    RuleR6RepeatedExpensiveFingerprints,
+    RuleR7SelectStar,
+    RuleR8CorrelatedSubquery,
+    RuleR9LargeOffset,
+    RuleR10UnsuitableIndexDesign,
 )
 from analyzer.optimizer.rules.base import OptimizationRule
 from analyzer.optimizer.scoring import deduplicate_and_rank
@@ -35,6 +41,11 @@ class RecommendationEngine:
                 RuleR3CardinalityMismatch(),
                 RuleR4NestedLoopJoin(),
                 RuleR5HighBufferReads(),
+                RuleR6RepeatedExpensiveFingerprints(),
+                RuleR7SelectStar(),
+                RuleR8CorrelatedSubquery(),
+                RuleR9LargeOffset(),
+                RuleR10UnsuitableIndexDesign(),
             )
         )
 
@@ -45,6 +56,7 @@ class RecommendationEngine:
         *,
         table_stats: dict[str, TableStatistics] | None = None,
         index_metadata: dict[str, list[IndexDefinition]] | None = None,
+        fingerprint_stats: FingerprintStatistics | None = None,
     ) -> RecommendationBatchResult:
         """Evaluate all configured rules against parsed plan and AST metadata."""
         context = OptimizationContext(
@@ -52,6 +64,7 @@ class RecommendationEngine:
             sql_metadata=sql_metadata,
             table_stats=table_stats or {},
             index_metadata=index_metadata or {},
+            fingerprint_stats=fingerprint_stats,
         )
 
         raw_recommendations = []

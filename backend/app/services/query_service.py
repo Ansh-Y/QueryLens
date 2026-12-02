@@ -1,16 +1,21 @@
 """Service layer orchestrating SQL validation, fingerprinting, jobs, plans, and recommendations."""
 
+import hashlib
 import logging
+import math
 import uuid
 from dataclasses import asdict
+from datetime import datetime
+from typing import Literal
 
+from analyzer.algorithms import SlidingWindowLatencyDetector, TopKSlowQueries
 from analyzer.optimizer.scoring import get_severity_rank
 from analyzer.parser.fingerprint import FingerprintError, fingerprint_sql
 from analyzer.parser.sql_parser import SQLValidationResult, validate_sql
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import Settings
+from app.core.config import Settings, get_settings
 from app.core.security import redact_sql_literals
 from app.models.query_run import QueryRun
 from app.repositories.connection_repo import DEFAULT_DEMO_WORKSPACE_ID
@@ -19,10 +24,15 @@ from app.repositories.query_repo import (
     get_query_run_by_idempotency_key,
     get_query_run_with_details,
     get_query_run_with_plan,
+    list_query_history_rows,
+    list_workspace_completed_runs_for_telemetry,
 )
 from app.schemas.query import (
+    LatencySpikeAlertSchema,
     QueryAnalyzeRequest,
     QueryAnalyzeResponse,
+    QueryHistoryItemSchema,
+    QueryHistoryResponse,
     QueryJobStatusResponse,
     QueryPlanResponse,
     QueryRecommendationsResponse,
@@ -31,6 +41,15 @@ from app.schemas.query import (
     RuleDiagnosticResponse,
     SQLMetadataSchema,
     SQLValidationErrorSchema,
+    TopSlowQueryItemSchema,
+)
+from app.services.cache_service import (
+    TTL_EXECUTION_PLAN_S,
+    TTL_FINGERPRINT_VALIDATE_S,
+    TTL_QUERY_HISTORY_S,
+    TTL_RECOMMENDATIONS_S,
+    get_cache_service,
+    hash_cache_params,
 )
 from app.services.connection_service import ConnectionValidationError, resolve_approved_connection
 from app.workers.celery_app import celery_app
@@ -80,6 +99,38 @@ def validate_sql_query(sql: str, settings: Settings) -> QueryValidateResponse:
         metadata=_to_metadata_schema(result),
         errors=_to_error_schemas(result),
     )
+
+
+async def validate_sql_query_cached(
+    sql: str,
+    settings: Settings,
+    *,
+    workspace_id: uuid.UUID | None = None,
+) -> QueryValidateResponse:
+    """Validate SQL and cache valid AST/fingerprint metadata in L1 LRU + Redis L2."""
+    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
+    cache = get_cache_service()
+    sql_digest = hashlib.sha256(sql.strip().encode("utf-8")).hexdigest()[:32]
+    cached = await cache.get_json(
+        settings,
+        workspace_id=authorized,
+        namespace="validate",
+        item_key=sql_digest,
+    )
+    if cached is not None:
+        return QueryValidateResponse.model_validate(cached)
+
+    response = validate_sql_query(sql, settings)
+    if response.is_valid:
+        await cache.set_json(
+            settings,
+            workspace_id=authorized,
+            namespace="validate",
+            item_key=sql_digest,
+            payload=response.model_dump(mode="json"),
+            ttl_seconds=TTL_FINGERPRINT_VALIDATE_S,
+        )
+    return response
 
 
 def dispatch_analysis_job(query_run_id: uuid.UUID) -> str:
@@ -169,6 +220,13 @@ async def submit_query_analysis(
     await session.commit()
     await session.refresh(query_run)
 
+    await get_cache_service().invalidate_keys(
+        settings,
+        workspace_id=connection.workspace_id,
+        targets=[],
+        bump_namespaces=["history"],
+    )
+
     return QueryAnalyzeResponse(
         job_id=query_run.id,
         query_run_id=query_run.id,
@@ -215,8 +273,21 @@ async def get_query_execution_plan(
     session: AsyncSession,
     query_run_id: uuid.UUID,
     workspace_id: uuid.UUID | None = None,
+    settings: Settings | None = None,
 ) -> QueryPlanResponse:
     """Retrieve the persisted PostgreSQL JSON plan and normalized tree for a QueryRun."""
+    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
+    effective_settings = settings or get_settings()
+    cache = get_cache_service()
+    cached = await cache.get_json(
+        effective_settings,
+        workspace_id=authorized,
+        namespace="plan",
+        item_key=str(query_run_id),
+    )
+    if cached is not None:
+        return QueryPlanResponse.model_validate(cached)
+
     query_run = await get_query_run_with_plan(session, query_run_id)
     if query_run is None:
         raise HTTPException(
@@ -237,7 +308,7 @@ async def get_query_execution_plan(
         )
 
     plan = query_run.plan
-    return QueryPlanResponse(
+    response = QueryPlanResponse(
         query_run_id=query_run.id,
         connection_id=query_run.connection_id,
         status=query_run.status,
@@ -255,14 +326,36 @@ async def get_query_execution_plan(
         raw_plan_json=plan.raw_plan_json,
         normalized_tree_json=plan.normalized_tree_json,
     )
+    await cache.set_json(
+        effective_settings,
+        workspace_id=query_run.workspace_id,
+        namespace="plan",
+        item_key=str(query_run.id),
+        payload=response.model_dump(mode="json"),
+        ttl_seconds=TTL_EXECUTION_PLAN_S,
+    )
+    return response
 
 
 async def get_query_recommendations(
     session: AsyncSession,
     query_run_id: uuid.UUID,
     workspace_id: uuid.UUID | None = None,
+    settings: Settings | None = None,
 ) -> QueryRecommendationsResponse:
     """Retrieve persisted optimization recommendations for a completed QueryRun."""
+    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
+    effective_settings = settings or get_settings()
+    cache = get_cache_service()
+    cached = await cache.get_json(
+        effective_settings,
+        workspace_id=authorized,
+        namespace="recs",
+        item_key=str(query_run_id),
+    )
+    if cached is not None:
+        return QueryRecommendationsResponse.model_validate(cached)
+
     query_run = await get_query_run_with_details(session, query_run_id)
     if query_run is None:
         raise HTTPException(
@@ -318,7 +411,7 @@ async def get_query_recommendations(
                         findings_count=int(diag_payload.get("findings_count", 0)),
                     )
 
-    return QueryRecommendationsResponse(
+    response = QueryRecommendationsResponse(
         query_run_id=query_run.id,
         workspace_id=query_run.workspace_id,
         status=query_run.status,
@@ -327,3 +420,177 @@ async def get_query_recommendations(
         diagnostics=diagnostics,
         total_count=len(items),
     )
+    if query_run.status == "completed":
+        await cache.set_json(
+            effective_settings,
+            workspace_id=query_run.workspace_id,
+            namespace="recs",
+            item_key=str(query_run.id),
+            payload=response.model_dump(mode="json"),
+            ttl_seconds=TTL_RECOMMENDATIONS_S,
+        )
+    return response
+
+
+async def get_query_history(
+    session: AsyncSession,
+    *,
+    settings: Settings,
+    workspace_id: uuid.UUID | None = None,
+    status_filter: str | None = None,
+    fingerprint: str | None = None,
+    search: str | None = None,
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    sort_by: Literal[
+        "created_at", "execution_time_ms", "total_cost", "planning_time_ms"
+    ] = "created_at",
+    sort_order: Literal["asc", "desc"] = "desc",
+    page: int = 1,
+    page_size: int = 20,
+) -> QueryHistoryResponse:
+    """List paginated workspace query history with Top-K slow query & latency spike analytics."""
+    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
+    cache = get_cache_service()
+    gen = await cache.get_namespace_generation(settings, authorized, "history")
+    filter_hash = hash_cache_params(
+        {
+            "gen": gen,
+            "status": status_filter,
+            "fingerprint": fingerprint,
+            "search": search,
+            "date_from": date_from.isoformat() if date_from else None,
+            "date_to": date_to.isoformat() if date_to else None,
+            "sort_by": sort_by,
+            "sort_order": sort_order,
+            "page": page,
+            "page_size": page_size,
+        }
+    )
+    cached = await cache.get_json(
+        settings,
+        workspace_id=authorized,
+        namespace="history",
+        item_key=filter_hash,
+    )
+    if cached is not None:
+        return QueryHistoryResponse.model_validate(cached)
+
+    rows, total_count = await list_query_history_rows(
+        session,
+        workspace_id=authorized,
+        status_filter=status_filter,
+        fingerprint=fingerprint,
+        search=search,
+        date_from=date_from,
+        date_to=date_to,
+        sort_by=sort_by,
+        sort_order=sort_order,
+        page=page,
+        page_size=page_size,
+    )
+
+    history_items: list[QueryHistoryItemSchema] = []
+    for run, connection_name, rec_count, has_plan in rows:
+        sql_source = run.normalized_sql or run.raw_sql
+        preview = " ".join(sql_source.split())[:220]
+        history_items.append(
+            QueryHistoryItemSchema(
+                query_run_id=run.id,
+                connection_id=run.connection_id,
+                connection_name=connection_name,
+                sql_preview=preview,
+                normalized_sql=run.normalized_sql,
+                sql_fingerprint=run.sql_fingerprint,
+                status=run.status,
+                explain_mode=run.explain_mode,
+                planning_time_ms=run.planning_time_ms,
+                execution_time_ms=run.execution_time_ms,
+                total_cost=run.total_cost,
+                recommendation_count=rec_count,
+                has_plan=has_plan,
+                error_message=run.error_message,
+                created_at=run.created_at,
+                completed_at=run.completed_at,
+            )
+        )
+
+    # Integrate TopKSlowQueries + SlidingWindowLatencyDetector cleanly over workspace runs.
+    completed_runs = await list_workspace_completed_runs_for_telemetry(
+        session,
+        workspace_id=authorized,
+        limit=500,
+    )
+    topk = TopKSlowQueries(k=5, duplicate_policy="max")
+    detector = SlidingWindowLatencyDetector(window_seconds=86400.0, min_samples=5)
+    latest_spikes: dict[str, LatencySpikeAlertSchema] = {}
+
+    for run in completed_runs:
+        fp = run.sql_fingerprint
+        if not fp:
+            continue
+        sql_text = run.normalized_sql or run.raw_sql
+        topk.add_observation(
+            fp,
+            execution_time_ms=run.execution_time_ms,
+            total_cost=run.total_cost,
+            shared_read_blocks=run.shared_read_blocks,
+            sample_sql_preview=" ".join(sql_text.split())[:140],
+            latest_run_id=str(run.id),
+        )
+        observed_ms = (
+            run.execution_time_ms if run.execution_time_ms is not None else run.planning_time_ms
+        )
+        if observed_ms is not None:
+            anomaly = detector.observe(
+                str(authorized),
+                fp,
+                observed_ms,
+                timestamp_epoch_s=run.created_at.timestamp(),
+                run_id=str(run.id),
+            )
+            if anomaly.is_spike:
+                latest_spikes[fp] = LatencySpikeAlertSchema(
+                    sql_fingerprint=fp,
+                    observed_latency_ms=anomaly.observed_latency_ms,
+                    baseline_median_ms=anomaly.baseline_median_ms,
+                    baseline_mean_ms=anomaly.baseline_mean_ms,
+                    z_score=anomaly.z_score,
+                    relative_ratio=anomaly.relative_ratio,
+                    reason=anomaly.reason,
+                )
+
+    total_pages = max(1, math.ceil(total_count / page_size)) if total_count > 0 else 1
+    response = QueryHistoryResponse(
+        workspace_id=authorized,
+        items=history_items,
+        total_count=total_count,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        top_slow_queries=[
+            TopSlowQueryItemSchema(
+                sql_fingerprint=e.sql_fingerprint,
+                score=e.score,
+                metric_name=e.metric_name,
+                execution_time_ms=e.execution_time_ms,
+                total_cost=e.total_cost,
+                occurrence_count=e.occurrence_count,
+                sample_sql_preview=e.sample_sql_preview,
+                latest_run_id=e.latest_run_id,
+            )
+            for e in topk.top_k()
+        ],
+        latency_spikes=list(latest_spikes.values())[:5],
+    )
+
+    if gen != "offline":
+        await cache.set_json(
+            settings,
+            workspace_id=authorized,
+            namespace="history",
+            item_key=filter_hash,
+            payload=response.model_dump(mode="json"),
+            ttl_seconds=TTL_QUERY_HISTORY_S,
+        )
+    return response

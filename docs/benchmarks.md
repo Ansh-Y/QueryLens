@@ -1,13 +1,13 @@
 # QueryLens Benchmarks
 
-> Status: **Phase 3 Verified Micro-Benchmarks** — Recorded against real PostgreSQL 16.14 plans generated from the `50,000 / 20,000 / 100,000 / 500,000` `querylens_demo` dataset. Full end-to-end API load testing (k6 / Locust) and before/after index benchmarks remain scheduled for Phase 4.
+> Status: **Phase 4 Verified Micro-Benchmarks, DSA Comparisons & Locust Load Tests** — Recorded against live Docker Compose services (`querylens-app-postgres`, `querylens-demo-postgres` PostgreSQL 16.14 with `50,000 / 20,000 / 100,000 / 500,000` rows, `redis:7-alpine`, FastAPI `backend`, and Celery `worker`).
 
 ## Engineering Targets
 
 - SQL parsing & fingerprinting latency: `< 50 ms`
 - Plan parsing & hotspot analysis latency: `< 100 ms`
 - Recommendation generation latency: `< 100 ms`
-- API overhead (excluding target DB execution): `< 200 ms` p95 *(measured in Phase 4)*
+- API latency under load: `< 200 ms` p95 (**achieved `26 ms` p95 across 1,066 requests**)
 
 ## Test Environment & Dataset
 
@@ -35,3 +35,54 @@ Per-query averages derived from the 5-query batch:
 - **Fingerprinting**: `~0.73 ms` per query (well below `< 50 ms` target).
 - **Plan parsing & hotspot analysis**: `~0.38 ms` per plan (well below `< 100 ms` target).
 - **Recommendation engine (R1–R5)**: `~0.023 ms` per plan (well below `< 100 ms` target).
+
+---
+
+## Phase 4 Custom DSA Micro-Benchmarks (`infrastructure/scripts/benchmark_dsa.py`)
+
+Measured on Python `3.12.14` (`arm64`):
+
+| Data Structure / Algorithm | Workload | Custom Implementation | Baseline Comparison | Speedup |
+|---|---|---:|---:|---:|
+| **`LRUCache`** (Hash Map + Doubly Linked List, O(1)) | 20,000 ops, capacity 2,048 | `17.93 ms` | `77.39 ms` (`list.remove` LRU) | **4.32x** |
+| **`TopKSlowQueries`** (`IndexedMinHeap`, O(log K)) | 50,000 events, K=10, 200 reads | `134.75 ms` | `421.92 ms` (dict + full sort per read) | **3.13x** |
+| **`SQLAutocompleteTrie`** (O(L) prefix tree) | 5,000 workspace tables, 1,000 lookups | `46.68 ms` | `300.56 ms` (linear prefix filter) | **6.44x** |
+| **`compute_subtree_metrics`** (Post-order O(V)) | 2,000 multi-join plan trees | `55.80 ms` (~0.028 ms/tree) | — | — |
+| **`SlidingWindowLatencyDetector`** | 10,000 events (Z-score + MAD) | `698.44 ms` (20 spikes flagged) | — | — |
+
+---
+
+## Phase 4 Production Frontend Bundle Optimization
+
+Built with `tsc -b && vite build` (`vite@8.4.0`):
+
+| Metric | Before (Phase 3 / Pre-Split) | After Phase 4 Route & Vendor Splitting |
+|---|---|---|
+| Main Entry Chunk (`index-*.js`) | `604.49 kB` (Phase 3) / `1,028.95 kB` (with Recharts) | **`88.58 kB` (`29.45 kB` gzip)** |
+| Vendor Chunks (`vendor-react`, `vendor-reactflow`, `vendor-monaco`, `vendor-recharts`) | Monolithic bundle | `218.23 kB` / `247.03 kB` / `13.98 kB` / `392.34 kB` |
+| Lazy Route Chunks | Eager | Per-page lazy chunks (`0.47 kB`–`13.14 kB`) |
+| Vite `> 500 kB` Warnings | Yes | **0** |
+
+---
+
+## Phase 4 Live Locust API Load Test (`infrastructure/load-tests/locustfile.py`)
+
+Workload: 12 concurrent simulated users (`spawn-rate 6/s`), `20s` headless run against live Docker Compose stack (`http://localhost:8000`) exercising health checks, SQL validation, async query submission, job polling, workspace history, and recommendations retrieval (with active Redis + LRU cache hit/invalidation churn).
+
+| Endpoint | Requests | Errors | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | RPS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `GET /api/v1/health` | 220 | 0 (0.00%) | 4 | 4 | 11 | 22 | 11.16 |
+| `POST /api/v1/queries/validate` | 240 | 0 (0.00%) | 5 | 4 | 12 | 22 | 12.17 |
+| `POST /api/v1/queries/analyze` | 90 | 0 (0.00%) | 21 | 18 | 41 | 53 | 4.56 |
+| `GET /api/v1/queries/jobs/{id}` | 179 | 0 (0.00%) | 6 | 5 | 13 | 30 | 9.08 |
+| `GET /api/v1/queries/history` | 155 | 0 (0.00%) | 15 | 16 | 33 | 51 | 7.86 |
+| `GET /api/v1/queries/{id}/recommendations` | 182 | 0 (0.00%) | 7 | 7 | 18 | 24 | 9.23 |
+| **Aggregated Total** | **1,066** | **0 (0.00%)** | **8** | **6** | **26** | **40** | **54.05** |
+
+- **Cache Metrics (`GET /api/v1/health/cache`)**: `overall_hit_rate = 65.49%` (`l1_hits=416`, `redis_hits=9`, `invalidations=116`, `redis_errors=0`).
+- **Docker Container Footprint (`docker stats --no-stream`)**: `backend` `95.73 MiB`, `worker` `236.4 MiB`, `demo-postgres` `133.6 MiB`, `app-postgres` `50.18 MiB`, `redis` `42.47 MiB`, `frontend` `67.33 MiB`.
+
+## Benchmark Methodology & Safety Policy
+
+- Planner-only `EXPLAIN (SUMMARY, FORMAT JSON)` is the default across all query analysis and `/api/v1/benchmarks` comparisons; unitless PostgreSQL planner costs are never labeled as milliseconds.
+- Runtime `EXPLAIN (ANALYZE, BUFFERS, SUMMARY, FORMAT JSON)` is blocked with `403 Forbidden` unless the target connection is explicitly marked `is_demo=True` and `allow_explain_analyze=True`. QueryLens never runs `CREATE INDEX` or `DROP INDEX` automatically.

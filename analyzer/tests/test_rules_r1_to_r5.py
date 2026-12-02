@@ -464,7 +464,7 @@ def test_deduplication_and_severity_ranking_and_engine_orchestration() -> None:
         plan,
         table_stats={"orders": TableStatistics("orders", 100000)},
     )
-    assert set(batch.diagnostics.keys()) == {"R1", "R2", "R3", "R4", "R5"}
+    assert {f"R{i}" for i in range(1, 11)} == set(batch.diagnostics.keys())
     assert batch.diagnostics["R1"].status == "triggered"
     assert batch.diagnostics["R2"].status == "triggered"
     assert batch.diagnostics["R3"].status == "insufficient_evidence"

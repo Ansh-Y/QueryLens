@@ -109,6 +109,10 @@ export interface ExecutionPlanNodeData {
   subplan_name: string | null;
   parallel_aware: boolean;
   is_expensive?: boolean;
+  subtree_node_count?: number;
+  subtree_cost_share_pct?: number;
+  subtree_exclusive_cost?: number;
+  is_expensive_branch?: boolean;
   [key: string]: unknown;
 }
 
@@ -124,6 +128,7 @@ export interface PlanGraphEdge {
   source: string;
   target: string;
   label?: string;
+  is_expensive_branch?: boolean;
 }
 
 export interface NodeCostDistributionEntry {
@@ -217,4 +222,146 @@ export interface QueryRecommendationsResponse {
   recommendations: RecommendationItem[];
   diagnostics: Record<string, RuleDiagnostic>;
   total_count: number;
+}
+
+export interface AutocompleteSuggestionItem {
+  token: string;
+  kind: "keyword" | "function" | "table" | "column" | "saved_query" | string;
+  detail: string | null;
+}
+
+export interface SQLAutocompleteResponse {
+  prefix: string;
+  workspace_id: string;
+  suggestions: AutocompleteSuggestionItem[];
+}
+
+export interface QueryHistoryItem {
+  query_run_id: string;
+  connection_id: string;
+  connection_name: string;
+  sql_preview: string;
+  normalized_sql: string | null;
+  sql_fingerprint: string | null;
+  status: string;
+  explain_mode: string;
+  planning_time_ms: number | null;
+  execution_time_ms: number | null;
+  total_cost: number | null;
+  recommendation_count: number;
+  has_plan: boolean;
+  error_message: string | null;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface TopSlowQueryItem {
+  sql_fingerprint: string;
+  score: number;
+  metric_name: string;
+  execution_time_ms: number | null;
+  total_cost: number | null;
+  occurrence_count: number;
+  sample_sql_preview: string | null;
+  latest_run_id: string | null;
+}
+
+export interface LatencySpikeAlert {
+  sql_fingerprint: string;
+  observed_latency_ms: number;
+  baseline_median_ms: number | null;
+  baseline_mean_ms: number | null;
+  z_score: number | null;
+  relative_ratio: number | null;
+  reason: string;
+}
+
+export interface QueryHistoryResponse {
+  workspace_id: string;
+  items: QueryHistoryItem[];
+  total_count: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+  top_slow_queries: TopSlowQueryItem[];
+  latency_spikes: LatencySpikeAlert[];
+}
+
+export interface SavedQueryItem {
+  id: string;
+  workspace_id: string;
+  connection_id: string | null;
+  title: string;
+  description: string | null;
+  sql_text: string;
+  sql_fingerprint: string | null;
+  tags: string[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SavedQueryListResponse {
+  workspace_id: string;
+  items: SavedQueryItem[];
+  total_count: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
+}
+
+export interface BenchmarkSideMetrics {
+  query_run_id: string;
+  sql_fingerprint: string | null;
+  normalized_sql: string | null;
+  explain_mode: string;
+  metric_basis: "planner_estimate" | "measured_runtime" | string;
+  total_cost: number | null;
+  planning_time_ms: number | null;
+  execution_time_ms: number | null;
+  node_count: number | null;
+  max_depth: number | null;
+  shared_hit_blocks: number | null;
+  shared_read_blocks: number | null;
+  has_seq_scan: boolean | null;
+  has_index_scan: boolean | null;
+  has_sort: boolean | null;
+}
+
+export interface BenchmarkDeltaSummary {
+  optimization_label: string;
+  metric_basis: "planner_estimate" | "measured_runtime" | string;
+  same_fingerprint: boolean;
+  estimated_cost_delta: number | null;
+  estimated_cost_change_pct: number | null;
+  planning_time_delta_ms: number | null;
+  planning_time_change_pct: number | null;
+  execution_time_delta_ms: number | null;
+  execution_time_change_pct: number | null;
+  shared_read_blocks_delta: number | null;
+  comparison_summary: string;
+}
+
+export interface BenchmarkRunItem {
+  id: string;
+  workspace_id: string;
+  connection_id: string;
+  baseline_query_run_id: string;
+  optimized_query_run_id: string | null;
+  name: string;
+  notes: string | null;
+  status: string;
+  baseline_metrics: BenchmarkSideMetrics | null;
+  optimized_metrics: BenchmarkSideMetrics | null;
+  delta_summary: BenchmarkDeltaSummary | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BenchmarkListResponse {
+  workspace_id: string;
+  items: BenchmarkRunItem[];
+  total_count: number;
+  page: number;
+  page_size: number;
+  total_pages: number;
 }

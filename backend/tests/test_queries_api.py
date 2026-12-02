@@ -393,3 +393,47 @@ async def test_recommendations_endpoint_enforces_workspace_and_sorts_results(
     assert [item["rule_id"] for item in body["recommendations"]] == ["R1", "R2"]
     assert body["diagnostics"]["R3"]["status"] == "insufficient_evidence"
     assert forbidden_resp.status_code == 403
+
+
+async def test_autocomplete_endpoint_returns_trie_suggestions_and_isolates_workspaces(
+    api_client: AsyncClient,
+) -> None:
+    from app.repositories.connection_repo import DEFAULT_DEMO_WORKSPACE_ID
+
+    ws_a = DEFAULT_DEMO_WORKSPACE_ID
+    ws_b = uuid.uuid4()
+
+    async def fake_loader(
+        _session: object,
+        _settings: object,
+        workspace_id: uuid.UUID,
+        _connection_id: uuid.UUID | None,
+    ) -> list[tuple[str, str, str | None, int]]:
+        if workspace_id == ws_a:
+            return [("orders_alpha", "table", "demo", 90)]
+        return [("orders_beta", "table", "other", 90)]
+
+    app.dependency_overrides[get_app_db] = lambda: AsyncMock()
+    try:
+        with patch("app.services.autocomplete_service._load_workspace_objects", new=fake_loader):
+            resp_a = await api_client.get(
+                "/api/v1/queries/autocomplete?prefix=ord",
+                headers={"X-Workspace-Id": str(ws_a)},
+            )
+            resp_b = await api_client.get(
+                "/api/v1/queries/autocomplete?prefix=ord",
+                headers={"X-Workspace-Id": str(ws_b)},
+            )
+    finally:
+        app.dependency_overrides.clear()
+
+    assert resp_a.status_code == 200
+    tokens_a = {item["token"] for item in resp_a.json()["suggestions"]}
+    assert "orders_alpha" in tokens_a
+    assert "orders_beta" not in tokens_a
+    assert "ORDER BY" in tokens_a
+
+    assert resp_b.status_code == 200
+    tokens_b = {item["token"] for item in resp_b.json()["suggestions"]}
+    assert "orders_beta" in tokens_b
+    assert "orders_alpha" not in tokens_b
