@@ -1,4 +1,5 @@
 .git
+.github
 .venv
 venv
 __pycache__
@@ -6,10 +7,18 @@ __pycache__
 .pytest_cache
 .mypy_cache
 .ruff_cache
+.coverage
+**/.coverage
+coverage.xml
 frontend/node_modules
 frontend/dist
 frontend/coverage
+frontend/test-results
+frontend/playwright-report
+.playwright-mcp
+docs
 .env
 pgdata
 redisdata
+backups
 *.log

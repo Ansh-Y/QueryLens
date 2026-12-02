@@ -1,13 +1,18 @@
 """ASGI HTTP security middleware: payload size caps, security headers, and rate-limit headers."""
 
 import json
+import logging
 from collections.abc import Awaitable, Callable
+from time import perf_counter
 
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.core.config import get_settings
+from app.services.metrics_service import get_metrics_registry
+
+access_logger = logging.getLogger("querylens.access")
 
 
 class _BodyTooLargeError(Exception):
@@ -105,3 +110,39 @@ async def apply_security_headers_middleware(
             headers[str(k)] = str(v)
 
     return response
+
+
+async def observability_middleware(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """Measure HTTP request latency, record status metrics, and emit redacted access logs."""
+    start = perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        duration_ms = round((perf_counter() - start) * 1000.0, 2)
+        route_obj = request.scope.get("route")
+        route_path = getattr(route_obj, "path", None)
+        if not isinstance(route_path, str):
+            route_path = (
+                request.url.path if request.url.path in {"/health", "/metrics"} else "/unmatched"
+            )
+        get_metrics_registry().record_http_request(
+            method=request.method,
+            route=route_path,
+            status_code=status_code,
+            duration_ms=duration_ms,
+        )
+        access_logger.info(
+            "http_request",
+            extra={
+                "http_method": request.method,
+                "route": route_path,
+                "status_code": status_code,
+                "duration_ms": duration_ms,
+            },
+        )

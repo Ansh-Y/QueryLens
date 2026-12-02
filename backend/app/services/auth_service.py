@@ -2,6 +2,7 @@
 
 import logging
 import re
+import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
@@ -274,6 +275,59 @@ async def login_user(
     if existing_ws is None:
         await provision_personal_workspace_for_user(session, user=user, settings=settings)
 
+    family_id = uuid.uuid4()
+    auth_resp, _ = await _issue_session_tokens(
+        session,
+        response,
+        user=user,
+        settings=settings,
+        family_id=family_id,
+    )
+    await session.commit()
+    return auth_resp
+
+
+async def create_demo_session(
+    session: AsyncSession,
+    response: Response,
+    *,
+    settings: Settings,
+) -> AuthTokenResponse:
+    """Provision a sandboxed ephemeral demo account (`member` role) with seeded scenarios."""
+    from app.services.demo_seed_service import seed_workspace_demo_data
+
+    tag = uuid.uuid4().hex[:10]
+    email = f"demo-{tag}@demo.querylens.local"
+    user = await create_user(
+        session,
+        email=email,
+        full_name="Interactive Demo Visitor",
+        hashed_password=hash_password(secrets.token_urlsafe(32)),
+    )
+    workspace = Workspace(
+        name=f"Interactive Demo ({tag[:6]})",
+        slug=_slugify_workspace_name(f"demo-{tag}"),
+        owner_id=user.id,
+    )
+    session.add(workspace)
+    await session.flush()
+
+    # Assign restricted 'member' role so destructive workspace/connection actions remain blocked.
+    session.add(
+        WorkspaceMember(
+            workspace_id=workspace.id,
+            user_id=user.id,
+            role="member",
+        )
+    )
+    await session.flush()
+
+    await seed_workspace_demo_data(
+        session,
+        workspace_id=workspace.id,
+        user_id=user.id,
+        settings=settings,
+    )
     family_id = uuid.uuid4()
     auth_resp, _ = await _issue_session_tokens(
         session,

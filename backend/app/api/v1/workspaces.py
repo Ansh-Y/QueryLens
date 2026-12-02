@@ -6,13 +6,17 @@ from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.auth import get_current_user
-from app.api.dependencies.rate_limit import rate_limit_api
+from app.api.dependencies.rate_limit import (
+    rate_limit_api,
+    require_workspace_role_with_heavy_limit,
+)
 from app.api.dependencies.workspace import WorkspaceContext, require_path_workspace_role
 from app.core.config import Settings, get_settings
 from app.core.database import get_app_db
 from app.core.rbac import Permissions
 from app.models.user import User
 from app.schemas.workspace import (
+    DemoSeedResponse,
     WorkspaceCreateRequest,
     WorkspaceItemResponse,
     WorkspaceListResponse,
@@ -22,6 +26,7 @@ from app.schemas.workspace import (
     WorkspaceMemberRoleUpdateRequest,
     WorkspaceUpdateRequest,
 )
+from app.services.demo_seed_service import seed_workspace_demo_data
 from app.services.workspace_service import (
     add_workspace_member,
     create_user_workspace,
@@ -183,3 +188,31 @@ async def delete_member(
         target_user_id=user_id,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/{id}/seed-demo",
+    response_model=DemoSeedResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Seed Guided Demo Scenarios",
+)
+async def seed_workspace_demo_scenarios(
+    ctx: WorkspaceContext = Depends(
+        require_workspace_role_with_heavy_limit(
+            Permissions.BENCHMARKS_WRITE,
+            bucket="seed_demo",
+            from_path=True,
+        )
+    ),
+    session: AsyncSession = Depends(get_app_db),
+    settings: Settings = Depends(get_settings),
+) -> DemoSeedResponse:
+    """Safely populate or reset real demo EXPLAIN plans, recommendations, and benchmarks."""
+    summary = await seed_workspace_demo_data(
+        session,
+        workspace_id=ctx.workspace_id,
+        user_id=ctx.user.id,
+        settings=settings,
+    )
+    await session.commit()
+    return DemoSeedResponse.model_validate(summary)

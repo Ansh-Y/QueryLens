@@ -1,84 +1,230 @@
 # QueryLens
 
-**SQL Performance Analyzer & Database Optimization Platform**
+**Advanced SQL Performance Analyzer & Database Optimization Platform**
 
-QueryLens helps developers diagnose slow PostgreSQL queries by parsing SQL ASTs with `pglast`, normalizing query structures to SHA-256 fingerprints, executing controlled `EXPLAIN` plans asynchronously via Celery and Redis, visualizing execution trees with React Flow, running custom DSA telemetry engines, and generating deterministic, evidence-backed optimization recommendations (`R1`–`R10`).
-
-> **Current Milestone:** Phase 5 Complete (Production Auth with Argon2id + PyJWT + Rotating Refresh Tokens & Reuse Detection, Workspace RBAC [`owner`/`admin`/`member`/`viewer`], Non-Superuser Runtime PostgreSQL RLS Enforcement, Atomic Redis Lua Sliding-Window Rate Limiting, CORS & Body-Size Hardening, React Auth/Workspace/RBAC UI, Playwright Chromium E2E, and Security Suite — alongside Phases 1–4 AST Analysis, R1–R10 Rules, Custom DSAs, and Benchmarking).
+QueryLens is a production-oriented PostgreSQL performance diagnostics platform built for software and database engineers. Instead of treating SQL optimization as black-box guesswork, QueryLens parses queries using real PostgreSQL C/libpg_query ASTs (`pglast`), executes isolated `EXPLAIN (SUMMARY, FORMAT JSON)` plans asynchronously via Celery and Redis, visualizes execution trees with post-order subtree hotspot scoring, runs deterministic optimization rules (`R1`–`R10`), and enforces strict workspace isolation via JWT authentication, RBAC, and non-superuser PostgreSQL Row-Level Security (RLS).
 
 ---
 
-## Architecture
+## Problem Statement
 
-```
-React + TypeScript SPA  ──▶  FastAPI API (/api/v1)  ──▶  PostgreSQL (querylens_app)
-(Monaco, React Flow)               │                       (Plans, Recommendations, RLS)
-                                   ▼
-                              Redis Queue  ──▶  Celery Worker  ──▶  PostgreSQL (querylens_demo)
-                                               (analyzer pkg)      (querylens_readonly, 50k/20k/100k/500k)
+Developers routinely ship queries that pass functional tests locally yet degrade in production due to missing selective indexes, redundant sorting, `SELECT *` projection bloat, correlated subqueries, or deep `OFFSET` pagination. Raw `EXPLAIN` JSON output is difficult to interpret at scale, manual optimization lacks reproducible before/after benchmarking, and connecting arbitrary SQL analyzers directly to databases introduces severe SQL-injection and multi-tenant data leakage risks.
+
+QueryLens solves this cleanly by separating the **Control Plane** (`querylens_app` with strict tenant RLS) from an isolated **Controlled Read-Only Data Plane** (`querylens_demo`), proving every optimization recommendation with inspectable PostgreSQL AST and execution-plan evidence.
+
+---
+
+## Key Features
+
+- **PostgreSQL AST Validation & Structural Fingerprinting (`analyzer/parser/`)**:
+  - Single-statement read-only `SELECT` & CTE enforcement using `pglast` (rejects stacked queries, DDL/DML, transaction control, writeable CTEs, locks, and unsafe side-effect functions).
+  - Scope-aware AST literal normalization and SHA-256 structural fingerprinting (`customer_id = 100` ≡ `customer_id = 200`).
+- **Execution Plan Tree, Subtree Metrics & Hotspot Scoring (`analyzer/execution_plan/`)**:
+  - Asynchronous `EXPLAIN (SUMMARY, FORMAT JSON)` execution via Celery workers (`querylens_readonly`, `SET LOCAL TRANSACTION READ ONLY`, statement/lock timeouts).
+  - Interactive React Flow node graph with O(V) post-order subtree cost aggregation, expensive branch attribution, buffer read/hit analysis, and per-node cost share inspection.
+- **Deterministic Optimization Rule Engine `R1`–`R10` (`analyzer/optimizer/`)**:
+  - `R1`: Selective sequential scan indexing opportunities (`pg_class` + `pg_indexes` aware)
+  - `R2`: Expensive sort operators and ordered index opportunities
+  - `R3`: Planner vs. actual row cardinality mismatches
+  - `R4`: High-cost nested loop joins
+  - `R5`: High shared buffer block reads
+  - `R6`: Repeated expensive query fingerprints (frequency weighted by cost/runtime)
+  - `R7`: `SELECT *` / `alias.*` wildcard projections (ignoring `COUNT(*)` and `EXISTS (SELECT *)`)
+  - `R8`: AST- & plan-verified correlated subqueries (respecting Semi/Anti join decorrelation)
+  - `R9`: Large `OFFSET` pagination with cursor/keyset rewrite guidance
+  - `R10`: Unsuitable or redundant index detection without blind auto-DDL
+- **Custom Algorithms & Data Structures (`analyzer/algorithms/`)**:
+  - `LRUCache`: Hash map + doubly linked list providing O(1) lookups, evictions, and TTL expiration.
+  - `TopKSlowQueries`: `IndexedMinHeap` updating O(log K) running slow-query leaderboards.
+  - `SQLAutocompleteTrie`: Workspace-isolated schema prefix trie serving table/column suggestions in O(L).
+  - `compute_subtree_metrics`: Post-order AST/plan tree rollup in O(V).
+  - `SlidingWindowLatencyDetector`: Streaming Z-score & MAD outlier detection for latency regressions.
+- **Multi-Tier Redis Caching, History, Saved Queries & Benchmarking**:
+  - Two-tier cache (L1 LRU + L2 Redis) with monotonic workspace namespace generation tokens (`O(1)` invalidation).
+  - Before/after benchmark comparisons strictly distinguishing planner cost estimates from measured runtime (`EXPLAIN ANALYZE` gated to `is_demo` + `allow_explain_analyze`).
+- **Production Auth, RBAC, PostgreSQL RLS & Security Hardening**:
+  - Argon2id (`pwdlib`) password hashing, PyJWT verification (`iss`, `aud`, `exp`, `jti`, `fid`), and SHA-256 rotating refresh cookies with automatic token-family reuse revocation.
+  - Multi-workspace RBAC (`owner`, `admin`, `member`, `viewer`) + non-superuser PostgreSQL runtime role (`querylens_runtime`) with `SET LOCAL app.current_workspace_id` RLS policies.
+  - Atomic Redis Lua sliding-window rate limiter (`429` + `Retry-After`), `413` streamed body caps, strict CORS allowlists, security headers, and log redaction.
+- **Observability & Guided Interactive Demo**:
+  - Structured JSON logs with `X-Request-ID`, SQLAlchemy pool gauges, cross-process Celery task counters, protected Prometheus `/metrics` & JSON `/api/v1/health/metrics`, frontend `ErrorBoundary`, and one-click sandboxed demo mode with a 6-step onboarding checklist.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    Browser["React 19 + TypeScript SPA (Monaco, React Flow, Recharts)"]
+    Proxy["Nginx Reverse Proxy / Cloud CDN"]
+    API["FastAPI Backend (PyJWT, RBAC, Lua Rate Limit, Metrics)"]
+    Redis[("Redis 7 (Lua Limiter, L2 Cache, Celery Broker)")]
+    Worker["Celery Worker (pglast AST, R1-R10 Engine, Plan Parser)"]
+    AppDB[("PostgreSQL 16 Control Plane (querylens_app + RLS)")]
+    DemoDB[("PostgreSQL 16 Synthetic Dataset (querylens_demo: 500k+ rows)")]
+
+    Browser -->|"HTTPS + Bearer JWT + HttpOnly Cookie"| Proxy
+    Proxy -->|"/api/* & /health"| API
+    API <--> Redis
+    API <-->|"querylens_runtime + SET LOCAL RLS"| AppDB
+    API -->|"Enqueue Task"| Redis
+    Redis --> Worker
+    Worker -->|"EXPLAIN (SUMMARY, FORMAT JSON)"| DemoDB
+    Worker --> AppDB
 ```
 
-For full details, see:
-- [Architecture](docs/architecture.md)
-- [Implementation Plan](docs/implementation-plan.md)
-- [Task Tracker](docs/tasks.md)
-- [Database Design](docs/database-design.md)
+Deep-dive documentation & additional Mermaid sequence/flow diagrams:
+- [System Architecture & 6 Mermaid Diagrams](docs/system-architecture.md)
+- [Production Readiness Audit](docs/production-readiness-audit.md)
+- [Cloud Architecture Comparison](docs/cloud-architecture-comparison.md)
+- [Deployment Guide (Compose + Cloud PaaS)](docs/deployment-guide.md)
+- [Database Reliability & Backups](docs/database-reliability.md)
+- [Monitoring & Observability](docs/monitoring.md)
 - [Security Architecture](docs/security.md)
 - [API Documentation](docs/api-documentation.md)
-- [Benchmarks](docs/benchmarks.md)
+- [Engineering & System Design Interview Guide](docs/interview-guide.md)
 
 ---
 
-## Key Implemented Features (Phases 1–4)
+## Technology Stack
 
-- **PostgreSQL AST Validation & Fingerprinting (`analyzer/parser/`)**: `pglast`-based single-statement read-only `SELECT` validator rejecting DML/DDL/transactions/writeable CTEs/locks/unsafe functions, plus AST literal normalization, scope-aware correlation/predicate extraction, and SHA-256 structural fingerprinting.
-- **Execution Plan Tree, Subtree Traversal & Hotspot Scoring (`analyzer/execution_plan/`)**: Parses PostgreSQL `EXPLAIN (FORMAT JSON)` into positioned React Flow graphs with O(V) post-order subtree metrics, expensive branch detection, cost distributions, sort/join summaries, and documented hotspot scores.
-- **Deterministic Rule Engine R1–R10 (`analyzer/optimizer/`)**:
-  - `R1`: Selective sequential scan indexing opportunities
-  - `R2`: Expensive sort operations and ordered index considerations
-  - `R3`: Estimated vs. actual row cardinality mismatch
-  - `R4`: Potentially inefficient nested-loop joins
-  - `R5`: High shared buffer reads
-  - `R6`: Repeated expensive query fingerprints (combines workspace run frequency with cost/runtime; ignores frequent cheap queries)
-  - `R7`: `SELECT *` / `alias.*` wildcard projections (ignoring `COUNT(*)` and `EXISTS (SELECT * ...)`)
-  - `R8`: AST- & plan-verified correlated subqueries (respecting PG Semi/Anti join decorrelation; warns against blind joins)
-  - `R9`: Large `OFFSET` pagination with keyset/cursor alternatives
-  - `R10`: Unsuitable index design (redundant/prefix indexes, mismatched column order, missing composite extensions without auto-DDL)
-- **Custom Data Structures (`analyzer/algorithms/`)**: Hash-Map + Doubly Linked List `LRUCache` O(1), `IndexedMinHeap` / `TopKSlowQueries` O(log K), workspace-isolated `SQLAutocompleteTrie` O(L), `compute_subtree_metrics` post-order tree analysis O(V), and statistical `SlidingWindowLatencyDetector`.
-- **Two-Tier Redis Caching, History, Saved Queries & Benchmarking**: FastAPI REST endpoints for `/connections`, `/queries/validate`, `/queries/analyze`, `/queries/jobs/{id}`, `/queries/{id}/plan`, `/queries/{id}/recommendations`, `/queries/history`, `/queries/autocomplete`, `/saved-queries`, `/benchmarks`, and `/health/cache`; Celery worker + graceful Redis L2 / LRU L1 fallback; and lazy-split React Workspace, History, Saved Queries, Execution Plan Explorer, and Benchmarks UI.
-
-- **Production Auth & Workspace RBAC (Phase 5)**: Argon2id password hashing (`pwdlib`), PyJWT access tokens (`iss`/`aud`/`exp`/`jti`/`fid` verification), opaque 384-bit rotating refresh tokens persisted as SHA-256 hashes in `refresh_tokens` with reuse-detection family revocation, HttpOnly cookie + memory-only access token handling, multi-tenant workspaces with `owner`/`admin`/`member`/`viewer` RBAC permissions, and live React Auth, Workspace Switcher, Connections probe, and Member Administration UI.
-- **PostgreSQL Runtime RLS & API Hardening**: Runtime API and Celery worker sessions connect via non-superuser `querylens_runtime` (`NOSUPERUSER`, `NOINHERIT`) and bind transaction-local `SET LOCAL app.current_workspace_id` across all 6 workspace-owned tables; protected by atomic Redis Lua sliding-window rate limiting (`429` + `Retry-After`), pure-ASGI request size caps (`413`), strict CORS allowlists, security headers, and log secret redaction.
+| Layer | Technologies |
+|---|---|
+| **Frontend** | React 19, TypeScript 5.9, Vite 8, Tailwind CSS 4, Monaco Editor, React Flow (`@xyflow/react`), Recharts, Zustand, TanStack Query |
+| **Backend API** | Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2.x Async (`psycopg3`), Alembic, PyJWT, Argon2id (`pwdlib`), Cryptography (Fernet) |
+| **Analyzer Engine** | `pglast` (`libpg_query` PostgreSQL C parser), custom DSA library, deterministic rule engine (`R1`–`R10`) |
+| **Async & Cache** | Celery 5, Redis 7 (Lua sliding-window rate limit, L2 distributed cache, message broker) |
+| **Databases** | PostgreSQL 16 (`querylens_app` control plane with RLS + `querylens_demo` benchmark schema) |
+| **Infra & QA** | Docker / Multi-stage Prod Compose, Nginx 1.27, GitHub Actions CI/CD, Pytest, Vitest, Playwright Chromium E2E, Locust |
 
 ---
 
-## Quick Start (Docker Compose)
+## Screenshots
 
-1. Copy the example environment file and configure keys:
+| Overview & 6-Step Guided Onboarding | SQL Workspace & React Flow Execution Tree |
+|---|---|
+| ![Overview Dashboard](docs/screenshots/dashboard-onboarding.png) | ![SQL Workspace Plan](docs/screenshots/sql-workspace-plan.png) |
+
+| Evidence-Based R1–R10 Recommendations | Before / After Benchmark Comparison |
+|---|---|
+| ![Recommendations View](docs/screenshots/recommendations.png) | ![Benchmark Comparison](docs/screenshots/benchmarks.png) |
+
+---
+
+## Local Setup & Quick Start
+
+### Prerequisites
+- Docker & Docker Compose v2
+- Python 3.12+ (with `.venv` or `uv`) & Node.js 24+ (for local unit/E2E runs)
+
+### Development Quick Start
+1. Copy the environment configuration and keep generated local secrets outside Git:
    ```bash
    cp .env.example .env
    ```
-2. Start the full stack:
+2. Start PostgreSQL (app + demo), Redis, FastAPI, Celery worker, and React dev server:
    ```bash
-   docker compose up --build -d
+   docker compose up --build -d --wait
    ```
-3. Seed the benchmark demo dataset (`50k` customers, `20k` products, `100k` orders, `500k` order items) if not already initialized:
+3. *(Optional)* Seed the full 50k/20k/100k/500k benchmark demo dataset if not initialized in `benchmark` mode:
    ```bash
    make seed-demo
    ```
-4. Verify endpoints:
-   - Frontend: `http://localhost:5173` (sign up via `/register` or sign in at `/login`)
-   - Backend Health: `http://localhost:8000/api/v1/health/ready`
-   - OpenAPI Docs: `http://localhost:8000/docs`
+4. Open the application:
+   - **Frontend UI**: `http://localhost:5173` (Sign up at `/register`, sign in at `/login`, or click **Explore Guided Demo Workspace**)
+   - **API Readiness**: `http://localhost:8000/api/v1/health/ready`
+   - **OpenAPI Docs**: `http://localhost:8000/docs`
+
+### Key Environment Variables
+
+| Variable | Purpose | Production Requirement |
+|---|---|---|
+| `APP_ENV` | `development`, `staging`, or `production` | Enforces fail-fast security invariants when `production` |
+| `APP_DB_PASSWORD` / `APP_RUNTIME_DB_PASSWORD` | Control-plane owner vs. restricted RLS role credentials | Must differ; runtime uses non-superuser `querylens_runtime` |
+| `DEMO_DB_READONLY_PASSWORD` | Password for isolated read-only target `querylens_readonly` | Read-only SELECT only |
+| `REDIS_PASSWORD` / `REDIS_URL` | Authenticated Redis broker, cache, and rate-limiter backend | Required in `docker-compose.prod.yml` (`volatile-lru`) |
+| `CREDENTIAL_ENCRYPTION_KEY` | Fernet symmetric key encrypting stored connection passwords | Generate with `Fernet.generate_key()` |
+| `JWT_SECRET_KEY` | Signing secret for HS256 access tokens (`>= 32` bytes) | Generate with `secrets.token_urlsafe(48)` |
+| `COOKIE_SECURE` / `COOKIE_SAMESITE` | Refresh cookie transport policy | `COOKIE_SECURE=true` required when `APP_ENV=production` |
+| `METRICS_BEARER_TOKEN` | Bearer token protecting `/metrics` & `/health/metrics` | Recommended strong random secret |
+| `CORS_ORIGINS` | Allowed browser origins | Explicit HTTPS origins only in production |
+
+See [.env.example](.env.example) and [.env.production.example](.env.production.example) for complete defaults.
 
 ---
 
-## Testing & Benchmarking Commands
+## API Overview
 
-- `make lint` — Run Ruff lint/format checks, Mypy (`backend/app`, `analyzer`), ESLint, and TypeScript (`tsc -b`)
-- `make test` — Run `analyzer/tests`, `backend/tests` (with coverage), and `frontend` Vitest suite
-- `make test-integration` — Run real PostgreSQL + Redis + Celery E2E integration, RLS isolation, and live security tests against Docker Compose
-- `make test-e2e` — Run headless Chromium Playwright E2E tests against live Docker Compose (`cd frontend && npm run test:e2e`)
-- `.venv/bin/python infrastructure/scripts/benchmark_phase3.py` — Run analyzer rule micro-benchmarks against `querylens_demo`
-- `PYTHONPATH=. .venv/bin/python infrastructure/scripts/benchmark_dsa.py` — Compare custom DSA implementations against naive baselines
-- `.venv/bin/locust -f infrastructure/load-tests/locustfile.py --host http://localhost:8000 --users 12 --spawn-rate 6 --run-time 20s --headless` — Run controlled Locust load tests against live API containers
+All application endpoints live under `/api/v1` (except `/health` and protected Prometheus `/metrics`):
+
+- **Auth & Identity**: `POST /auth/register`, `POST /auth/login`, `POST /auth/demo`, `POST /auth/refresh`, `POST /auth/logout`, `GET /users/me`
+- **Workspaces & RBAC**: `GET/POST /workspaces`, `GET/PATCH/DELETE /workspaces/{id}`, `GET/POST /workspaces/{id}/members`, `PATCH/DELETE /workspaces/{id}/members/{user_id}`, `POST /workspaces/{id}/seed-demo`
+- **Connections**: `GET /connections`, `POST /connections/{id}/test`
+- **SQL Analysis & Telemetry**: `POST /queries/validate`, `POST /queries/analyze`, `GET /queries/jobs/{id}`, `GET /queries/{id}/plan`, `GET /queries/{id}/recommendations`, `GET /queries/history`, `GET /queries/autocomplete`
+- **Saved Queries & Benchmarks**: `GET/POST /saved-queries`, `GET/PATCH/DELETE /saved-queries/{id}`, `GET/POST /benchmarks`, `GET /benchmarks/{id}`
+- **Observability**: `GET /health`, `GET /api/v1/health/ready`, `GET /api/v1/health/cache`, `GET /api/v1/health/worker`, `GET /api/v1/health/metrics`, `GET /metrics`
+
+Full schemas and examples: [API Documentation](docs/api-documentation.md).
+
+---
+
+## Security Architecture
+
+1. **Zero SQL Execution Beyond Controlled `SELECT`**: `pglast` AST parser blocks non-SELECT statements, multi-statement strings, writeable CTEs, locking clauses, and side-effecting admin functions before queuing; workers run under `SET LOCAL TRANSACTION READ ONLY` + `statement_timeout`.
+2. **Defense-in-Depth Multi-Tenancy**: Every tenant endpoint requires verified JWT identity + PostgreSQL `WorkspaceMember` RBAC check + transaction-local `SET LOCAL app.current_workspace_id` executed by `NOSUPERUSER` role `querylens_runtime` with PostgreSQL RLS across all 6 workspace tables.
+3. **Token & Cookie Hardening**: Access JWTs live strictly in client React memory (never `localStorage`); rotating opaque refresh tokens travel only via `HttpOnly` `SameSite` cookies and trigger full session-family revocation on reuse.
+4. **Abuse & Payload Protection**: Atomic Redis Lua sliding-window limiters (`10/min` auth, `120/min` API, `20/min` heavy analysis) with `trusted_proxy_ips` spoofing guard, pure-ASGI 1 MiB body-size enforcement (`413`), hardened Nginx CSP/frame headers, and log secret redaction.
+
+---
+
+## DSA & Benchmark Highlights
+
+Micro-benchmarks (`analyzer/` & live Docker Compose stack):
+
+| Component / DSA | Complexity & Design | Measured Result |
+|---|---|---|
+| **SQL Fingerprinting** | Single-pass `pglast` AST literal walker + SHA-256 | **`~0.73 ms`/query** (`3.65 ms` per 5-query batch) |
+| **Plan Parser & Hotspots** | Single-pass tree builder + post-order O(V) traversal | **`~0.38 ms`/plan** (`1.89 ms` per 5-plan batch) |
+| **`LRUCache`** | Hash map + doubly linked list | **`4.32x` faster** than list-based baseline (20k ops) |
+| **`TopKSlowQueries`** | Indexed Min-Heap (`O(log K)` updates, `O(1)` membership) | **`3.13x` faster** than dict + full sort (50k events) |
+| **`SQLAutocompleteTrie`** | Workspace-scoped prefix trie (`O(L)` prefix search) | **`6.44x` faster** than linear scan (5k tables) |
+| **Locust API Load Test** | 12 concurrent users, 1,066 mixed requests | **`26 ms` p95** latency, **`0.00%` error rate**, `54.05 RPS` |
+
+See [Benchmarks Report](docs/benchmarks.md) and Stage 9 QA metrics below.
+
+---
+
+## Testing & Verification Commands
+
+```bash
+# Lint, formatting, and strict static types (Ruff, Mypy, ESLint, tsc)
+make lint
+
+# Unit & security tests (Analyzer + Backend Pytest + Frontend Vitest)
+make test
+
+# Live PostgreSQL (RLS) + Redis + Celery integration & live security suites
+make test-integration
+
+# Headless Chromium Playwright E2E suite (auth, RBAC, isolation, analysis, benchmarks)
+make test-e2e
+
+# Automated PostgreSQL backup
+make db-backup
+```
+
+---
+
+## Deployment Instructions
+
+Choose between local/VPS **Production Docker Compose** (`docker-compose.prod.yml`) or **Cloud PaaS** (`Vercel` + `Render` Blueprint + `Neon` / `Upstash`):
+- Full step-by-step setup, secret generation commands, backup/restore automation, and provider approval gates: [Deployment Guide](docs/deployment-guide.md) & [Cloud Architecture Comparison](docs/cloud-architecture-comparison.md).
+
+---
+
+## Known Limitations
+
+- **PostgreSQL Dialects Only**: QueryLens relies on PostgreSQL's native `libpg_query` (`pglast`) parser and `EXPLAIN (FORMAT JSON)` format; MySQL, SQLite, and SQL Server execution plans are out of scope.
+- **Controlled Demo Connections Only by Default**: Arbitrary remote production PostgreSQL hosts are blocked unless explicitly added to `ALLOWED_TARGET_HOSTS`, preventing SSRF or accidental load against external production databases.
+- **Planner-Only Comparisons Without Controlled `EXPLAIN ANALYZE` Flag**: Cost deltas reflect PostgreSQL optimizer units rather than wall-clock runtime unless a controlled demo connection explicitly enables `allow_explain_analyze=true`.
+- **Hosted Free-Tier Worker Cost Constraints**: Render's free web tier sleeps after inactivity and background Celery workers require an active worker tier (e.g., Render Starter / Railway Hobby / `$5/mo` VPS Compose).

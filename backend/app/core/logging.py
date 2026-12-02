@@ -24,6 +24,10 @@ class JsonLogFormatter(logging.Formatter):
         request_id = request_id_ctx_var.get()
         if request_id is not None:
             payload["request_id"] = request_id
+        for field in ("http_method", "route", "status_code", "duration_ms"):
+            val = getattr(record, field, None)
+            if val is not None:
+                payload[field] = val
         if record.exc_info:
             payload["exception"] = redact_sensitive_text(self.formatException(record.exc_info))
         return json.dumps(payload, default=str)

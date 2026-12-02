@@ -80,7 +80,26 @@ Workload: 12 concurrent simulated users (`spawn-rate 6/s`), `20s` headless run a
 | **Aggregated Total** | **1,066** | **0 (0.00%)** | **8** | **6** | **26** | **40** | **54.05** |
 
 - **Cache Metrics (`GET /api/v1/health/cache`)**: `overall_hit_rate = 65.49%` (`l1_hits=416`, `redis_hits=9`, `invalidations=116`, `redis_errors=0`).
-- **Docker Container Footprint (`docker stats --no-stream`)**: `backend` `95.73 MiB`, `worker` `236.4 MiB`, `demo-postgres` `133.6 MiB`, `app-postgres` `50.18 MiB`, `redis` `42.47 MiB`, `frontend` `67.33 MiB`.
+- **Container Footprint (`docker stats --no-stream`)**: `backend` `95.73 MiB`, `worker` `236.4 MiB`, `demo-postgres` `133.6 MiB`, `app-postgres` `50.18 MiB`, `redis` `42.47 MiB`, `frontend` `67.33 MiB`.
+
+---
+
+## Phase 6 Fresh-Install Production Stack QA Telemetry
+
+Measured from a clean wipe & boot of `docker-compose.prod.yml` (isolated `app_pg_prod_data`, `demo_pg_prod_data`, `redis_prod_data`, multi-stage `backend.prod.Dockerfile` + static `nginx:1.27-alpine` `frontend`):
+
+- **Production Docker Image Sizes**:
+  - `querylens-prod-frontend` (Nginx `1.27-alpine` + Vite static dist): **`77.5 MB`** *(down from `860 MB` dev image)*
+  - `querylens-prod-backend` / `querylens-prod-worker` / `querylens-prod-migrator` (Python `3.12-slim` multi-stage, non-root `appuser`): **`629 MB`** *(down from `1.03 GB` dev image)*
+- **Production Container Resource Utilization (`docker stats --no-stream`)**:
+  - `querylens-prod-frontend`: `8.859 MiB / 256 MiB` (`0.00%` CPU)
+  - `querylens-prod-backend` (2 Uvicorn workers): `216.1 MiB / 512 MiB` (`0.61%` CPU)
+  - `querylens-prod-worker` (Celery concurrency 2): `173.8 MiB / 768 MiB` (`0.13%` CPU)
+  - `querylens-prod-demo-postgres` (`50k/20k/100k/500k` dataset): `32.54 MiB / 512 MiB` (`2.38%` CPU)
+  - `querylens-prod-app-postgres`: `34.11 MiB / 512 MiB` (`2.29%` CPU)
+  - `querylens-prod-redis` (authenticated AOF + `volatile-lru`): `11.5 MiB / 320 MiB` (`2.29%` CPU)
+- **Live Nginx -> Multi-Worker API Latency** (40 timed requests across `/health`, `/queries/{id}/recommendations`, `/queries/history`, `/queries/autocomplete`): **`8.01 ms` avg**, **`6.82 ms` p50**, **`8.41 ms` p95**.
+- **Production Frontend Bundle (`npm run build`)**: `dist/assets/index-*.js` **`102.11 kB` (`33.02 kB` gzip)**, zero `> 500 kB` chunk warnings (`✓ 2916 modules transformed`, built in `446ms`).
 
 ## Benchmark Methodology & Safety Policy
 

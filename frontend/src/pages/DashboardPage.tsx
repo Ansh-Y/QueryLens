@@ -1,6 +1,7 @@
 import { Activity, Bookmark, Database, Gauge } from "lucide-react";
 import { Link } from "react-router-dom";
 import { HealthStatusPanel } from "../components/dashboard/HealthStatusPanel";
+import { OnboardingChecklist } from "../components/dashboard/OnboardingChecklist";
 import {
   useBenchmarks,
   useConnections,
@@ -100,6 +101,15 @@ export function DashboardPage() {
           </div>
         </Link>
       </div>
+
+      <OnboardingChecklist
+        workspaceId={activeWs?.workspace_id}
+        role={activeWs?.role}
+        connectionCount={connectionCount}
+        analyzedCount={analyzedCount}
+        savedCount={savedCount}
+        benchmarkCount={benchmarkCount}
+      />
     </div>
   );
 }

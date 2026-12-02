@@ -6,6 +6,13 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: frontend-tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   frontend-test:
     name: Vitest + Production Build
@@ -23,6 +30,12 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Run Vitest unit tests
-        run: npm test -- --run
+        run: npx vitest run --reporter=default --reporter=junit --outputFile=vitest-report.xml
       - name: Build production bundle
         run: npm run build
+      - name: Upload frontend test report & build check
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-vitest-report
+          path: frontend/vitest-report.xml

@@ -1,0 +1,238 @@
+name: querylens-prod
+
+networks:
+  edge_net:
+    driver: bridge
+  backend_net:
+    driver: bridge
+    internal: true
+
+services:
+  app-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${APP_DB_NAME:-querylens_app}
+      POSTGRES_USER: ${APP_DB_USER:-querylens}
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?APP_DB_PASSWORD must be set}
+      APP_RUNTIME_DB_USER: ${APP_RUNTIME_DB_USER:-querylens_runtime}
+      APP_RUNTIME_DB_PASSWORD: ${APP_RUNTIME_DB_PASSWORD:?APP_RUNTIME_DB_PASSWORD must be set}
+    volumes:
+      - app_pg_prod_data:/var/lib/postgresql/data
+      - ./infrastructure/scripts/init-app-db.sh:/docker-entrypoint-initdb.d/01-init-app-db.sh:ro
+    networks:
+      - backend_net
+    mem_limit: 512m
+    cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${APP_DB_USER:-querylens} -d ${APP_DB_NAME:-querylens_app}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  demo-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DEMO_DB_NAME:-querylens_demo}
+      POSTGRES_USER: ${DEMO_DB_ADMIN_USER:-demo_admin}
+      POSTGRES_PASSWORD: ${DEMO_DB_ADMIN_PASSWORD:?DEMO_DB_ADMIN_PASSWORD must be set}
+      DEMO_DB_READONLY_USER: ${DEMO_DB_READONLY_USER:-querylens_readonly}
+      DEMO_DB_READONLY_PASSWORD: ${DEMO_DB_READONLY_PASSWORD:?DEMO_DB_READONLY_PASSWORD must be set}
+      DEMO_SEED_MODE: ${DEMO_SEED_MODE:-benchmark}
+    volumes:
+      - demo_pg_prod_data:/var/lib/postgresql/data
+      - ./database/schema:/opt/querylens-db/schema:ro
+      - ./database/seeds:/opt/querylens-db/seeds:ro
+      - ./infrastructure/scripts/init-demo-db.sh:/docker-entrypoint-initdb.d/01-init-demo-db.sh:ro
+    networks:
+      - backend_net
+    mem_limit: 512m
+    cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DEMO_DB_ADMIN_USER:-demo_admin} -d ${DEMO_DB_NAME:-querylens_demo}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - /bin/sh
+      - -c
+      - >
+        exec redis-server
+        --requirepass "$$REDIS_PASSWORD"
+        --appendonly yes
+        --appendfsync everysec
+        --maxmemory 256mb
+        --maxmemory-policy volatile-lru
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set}
+    volumes:
+      - redis_prod_data:/data
+    networks:
+      - backend_net
+    mem_limit: 320m
+    cpus: "0.5"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$REDIS_PASSWORD redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  migrator:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/backend.prod.Dockerfile
+    restart: "no"
+    env_file:
+      - ${ENV_FILE:-.env.production}
+    environment:
+      RUN_MIGRATIONS: "false"
+      APP_DB_HOST: app-postgres
+      APP_DB_PORT: 5432
+    command: ["alembic", "-c", "/app/backend/alembic.ini", "upgrade", "head"]
+    networks:
+      - backend_net
+    depends_on:
+      app-postgres:
+        condition: service_healthy
+      demo-postgres:
+        condition: service_healthy
+    mem_limit: 256m
+    cpus: "0.5"
+    security_opt:
+      - no-new-privileges:true
+
+  backend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/backend.prod.Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ${ENV_FILE:-.env.production}
+    environment:
+      RUN_MIGRATIONS: "false"
+      APP_DB_HOST: app-postgres
+      APP_DB_PORT: 5432
+      DEMO_DB_HOST: demo-postgres
+      DEMO_DB_PORT: 5432
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "${UVICORN_WORKERS:-2}"
+      - --no-access-log
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "*"
+    networks:
+      - edge_net
+      - backend_net
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    stop_grace_period: 30s
+    mem_limit: 512m
+    cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/backend.prod.Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ${ENV_FILE:-.env.production}
+    environment:
+      RUN_MIGRATIONS: "false"
+      APP_DB_HOST: app-postgres
+      APP_DB_PORT: 5432
+      DEMO_DB_HOST: demo-postgres
+      DEMO_DB_PORT: 5432
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+    command:
+      - celery
+      - -A
+      - app.workers.celery_app:celery_app
+      - worker
+      - --loglevel=info
+      - --concurrency=2
+      - --max-tasks-per-child=200
+    networks:
+      - backend_net
+    depends_on:
+      migrator:
+        condition: service_completed_successfully
+      demo-postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    stop_grace_period: 75s
+    mem_limit: 768m
+    cpus: "1.0"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.workers.celery_app:celery_app inspect ping -d celery@$$HOSTNAME"]
+      interval: 20s
+      timeout: 10s
+      retries: 5
+      start_period: 20s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/frontend.Dockerfile
+      target: prod
+      args:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-/api/v1}
+    restart: unless-stopped
+    ports:
+      - "${PROD_HTTP_PORT:-8088}:80"
+    networks:
+      - edge_net
+    depends_on:
+      backend:
+        condition: service_healthy
+    mem_limit: 256m
+    cpus: "0.5"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/nginx-health"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  app_pg_prod_data:
+  demo_pg_prod_data:
+  redis_prod_data:

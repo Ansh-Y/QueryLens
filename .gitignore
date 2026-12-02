@@ -16,6 +16,9 @@ build/
 htmlcov/
 .coverage
 .coverage.*
+coverage.xml
+pytest-*.xml
+vitest-report.xml
 
 # Node / Frontend
 node_modules/
@@ -29,8 +32,10 @@ test-results/
 # Environment & Secrets
 .env
 .env.local
+.env.production
 .env.*.local
 !.env.example
+!.env.production.example
 *.pem
 *.key
 
@@ -46,3 +51,4 @@ Thumbs.db
 *.log
 pgdata/
 redisdata/
+backups/

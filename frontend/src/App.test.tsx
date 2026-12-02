@@ -1,6 +1,7 @@
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { useAuthStore } from "./stores/authStore";
 
 describe("QueryLens App Shell", () => {
@@ -102,5 +103,20 @@ describe("QueryLens App Shell", () => {
     expect(screen.getByText("1.50 ms")).toBeInTheDocument();
     expect(screen.getByText("1.10 ms")).toBeInTheDocument();
     expect(screen.getByText("0.40 ms")).toBeInTheDocument();
+  });
+
+  it("catches unexpected component render errors inside ErrorBoundary", () => {
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const BrokenChild = () => {
+      throw new Error("Simulated chart render crash");
+    };
+    render(
+      <ErrorBoundary>
+        <BrokenChild />
+      </ErrorBoundary>,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent(/Something went wrong while rendering QueryLens/i);
+    expect(screen.getByRole("alert")).toHaveTextContent(/Simulated chart render crash/i);
+    consoleSpy.mockRestore();
   });
 });

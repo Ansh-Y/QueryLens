@@ -8,6 +8,16 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def _normalize_sqlalchemy_psycopg_url(raw_url: str) -> str:
+    """Ensure standard postgres:// / postgresql:// PaaS URLs use the psycopg3 dialect."""
+    cleaned = raw_url.strip()
+    if cleaned.startswith("postgres://"):
+        return "postgresql+psycopg://" + cleaned[len("postgres://") :]
+    if cleaned.startswith("postgresql://"):
+        return "postgresql+psycopg://" + cleaned[len("postgresql://") :]
+    return cleaned
+
+
 class Settings(BaseSettings):
     """Typed runtime configuration for QueryLens API and workers."""
 
@@ -23,6 +33,14 @@ class Settings(BaseSettings):
     app_version: str = Field(default="0.1.0")
     api_v1_prefix: str = Field(default="/api/v1")
     log_level: str = Field(default="INFO")
+    expose_api_docs: bool = Field(default=True)
+    db_pool_size: int = Field(default=10, ge=1, le=100)
+    db_max_overflow: int = Field(default=20, ge=0, le=100)
+    db_pool_recycle: int = Field(default=1800, ge=60, le=86400)
+    db_pool_timeout: int = Field(default=30, ge=5, le=120)
+    app_db_sslmode: str | None = Field(default=None)
+    demo_db_sslmode: str | None = Field(default=None)
+    metrics_bearer_token: str = Field(default="")
 
     # Application database (control plane — owner for migrations, restricted role for runtime)
     app_db_host: str = Field(default="localhost")
@@ -89,7 +107,7 @@ class Settings(BaseSettings):
     def app_database_url(self) -> str:
         """SQLAlchemy psycopg3 URL for the Application PostgreSQL database (migrations/admin)."""
         if self.app_database_url_override:
-            return self.app_database_url_override
+            return _normalize_sqlalchemy_psycopg_url(self.app_database_url_override)
         user = quote_plus(self.app_db_user)
         password = quote_plus(self.app_db_password)
         return (
@@ -101,7 +119,7 @@ class Settings(BaseSettings):
     def app_runtime_database_url(self) -> str:
         """SQLAlchemy psycopg3 URL for non-superuser runtime DB operations (enforces RLS)."""
         if self.app_runtime_database_url_override:
-            return self.app_runtime_database_url_override
+            return _normalize_sqlalchemy_psycopg_url(self.app_runtime_database_url_override)
         if self.app_runtime_db_password:
             user = quote_plus(self.app_runtime_db_user)
             password = quote_plus(self.app_runtime_db_password)
@@ -120,7 +138,7 @@ class Settings(BaseSettings):
     def demo_database_url(self) -> str:
         """SQLAlchemy psycopg3 URL for the Controlled Demo Target database (read-only role)."""
         if self.demo_database_url_override:
-            return self.demo_database_url_override
+            return _normalize_sqlalchemy_psycopg_url(self.demo_database_url_override)
         user = quote_plus(self.demo_db_readonly_user)
         password = quote_plus(self.demo_db_readonly_password)
         return (
@@ -132,7 +150,8 @@ class Settings(BaseSettings):
     def demo_psycopg_conninfo(self) -> str:
         """Raw psycopg3 connection URI for controlled read-only target inspection."""
         if self.demo_database_url_override:
-            return self.demo_database_url_override.replace("postgresql+psycopg://", "postgresql://")
+            normalized = _normalize_sqlalchemy_psycopg_url(self.demo_database_url_override)
+            return normalized.replace("postgresql+psycopg://", "postgresql://")
         user = quote_plus(self.demo_db_readonly_user)
         password = quote_plus(self.demo_db_readonly_password)
         return (

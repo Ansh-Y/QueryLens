@@ -3,6 +3,7 @@ import { lazy, Suspense, useEffect } from "react";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import { PublicOnlyRoute, RequireAuth } from "./components/auth/AuthGuard";
 import { AppLayout } from "./components/common/AppLayout";
+import { ErrorBoundary } from "./components/common/ErrorBoundary";
 import { refreshAccessSession } from "./services/apiClient";
 import { useAuthStore } from "./stores/authStore";
 
@@ -171,10 +172,12 @@ export function AppRoutes() {
 
 export default function App() {
   return (
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <AppRoutes />
-      </BrowserRouter>
-    </QueryClientProvider>
+    <ErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <BrowserRouter>
+          <AppRoutes />
+        </BrowserRouter>
+      </QueryClientProvider>
+    </ErrorBoundary>
   );
 }

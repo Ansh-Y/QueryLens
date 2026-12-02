@@ -28,6 +28,12 @@ export function logoutAccount(): Promise<{ status: string }> {
   });
 }
 
+export function launchDemoAccount(): Promise<AuthTokenResponse> {
+  return apiFetch<AuthTokenResponse>("/auth/demo", {
+    method: "POST",
+  });
+}
+
 export function fetchCurrentUser(): Promise<UserProfile> {
   return apiFetch<UserProfile>("/users/me");
 }

@@ -112,3 +112,13 @@ class WorkspaceMemberListResponse(BaseModel):
     workspace_id: uuid.UUID
     items: list[WorkspaceMemberResponse]
     total_count: int
+
+
+class DemoSeedResponse(BaseModel):
+    """Summary of curated PostgreSQL demo scenarios seeded into a workspace."""
+
+    workspace_id: uuid.UUID
+    seeded_runs: int
+    seeded_recommendations: int
+    seeded_saved_queries: int
+    seeded_benchmarks: int

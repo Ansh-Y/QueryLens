@@ -64,3 +64,17 @@ export function removeWorkspaceMember(workspaceId: string, userId: string): Prom
     method: "DELETE",
   });
 }
+
+export interface DemoSeedSummary {
+  workspace_id: string;
+  seeded_runs: number;
+  seeded_recommendations: number;
+  seeded_saved_queries: number;
+  seeded_benchmarks: number;
+}
+
+export function seedDemoWorkspace(workspaceId: string): Promise<DemoSeedSummary> {
+  return apiFetch<DemoSeedSummary>(`/workspaces/${workspaceId}/seed-demo`, {
+    method: "POST",
+  });
+}

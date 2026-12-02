@@ -120,7 +120,7 @@ def validate_password_strength(
     return errors
 
 
-def _validate_jwt_settings(settings: Settings) -> tuple[str, str]:
+def validate_jwt_settings(settings: Settings) -> tuple[str, str]:
     """Validate environment-managed JWT secret key and signing algorithm."""
     secret = (settings.jwt_secret_key or "").strip()
     lowered = secret.lower()
@@ -136,6 +136,35 @@ def _validate_jwt_settings(settings: Settings) -> tuple[str, str]:
     if algorithm not in _ALLOWED_JWT_ALGORITHMS:
         raise AuthConfigurationError(f"Unsupported JWT signing algorithm: {algorithm}")
     return secret, algorithm
+
+
+def validate_production_settings(settings: Settings) -> None:
+    """Enforce mandatory security invariants when APP_ENV=production."""
+    if settings.app_env.strip().lower() != "production":
+        return
+
+    validate_jwt_settings(settings)
+    CredentialCipher(settings.credential_encryption_key)
+    if not settings.uses_restricted_runtime_role:
+        raise AuthConfigurationError(
+            "Production requires APP_RUNTIME_DB_PASSWORD or APP_RUNTIME_DATABASE_URL "
+            "to enforce non-superuser PostgreSQL RLS."
+        )
+    if not settings.cookie_secure:
+        raise AuthConfigurationError(
+            "Production requires COOKIE_SECURE=true for HttpOnly refresh token cookies."
+        )
+    if not settings.cors_origins_list or any(
+        origin == "*" or origin.startswith("http://localhost")
+        for origin in settings.cors_origins_list
+    ):
+        raise AuthConfigurationError(
+            "Production requires explicit HTTPS CORS_ORIGINS without wildcards or localhost."
+        )
+
+
+def _validate_jwt_settings(settings: Settings) -> tuple[str, str]:
+    return validate_jwt_settings(settings)
 
 
 def create_access_token(

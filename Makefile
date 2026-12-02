@@ -1,4 +1,4 @@
-.PHONY: help up down logs ps migrate test test-backend test-analyzer test-frontend lint lint-backend lint-frontend build
+.PHONY: help up down logs ps migrate db-backup prod-build test test-backend test-analyzer test-frontend lint lint-backend lint-frontend build
 
 help:
 	@echo "QueryLens Developer Commands"
@@ -56,3 +56,9 @@ lint: lint-backend lint-frontend
 
 build:
 	docker compose build
+
+db-backup:
+	./infrastructure/scripts/backup-db.sh
+
+prod-build:
+	ENV_FILE=.env.production.example docker compose --env-file .env.production.example -f docker-compose.prod.yml build

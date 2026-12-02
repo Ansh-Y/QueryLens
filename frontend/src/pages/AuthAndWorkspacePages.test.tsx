@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { apiFetch } from "../services/apiClient";
 import { useAuthStore } from "../stores/authStore";
 import { ConnectionsPage } from "./ConnectionsPage";
+import { DashboardPage } from "./DashboardPage";
 import { LoginPage } from "./LoginPage";
 import { SavedQueriesPage } from "./SavedQueriesPage";
 import { SettingsPage } from "./SettingsPage";
@@ -231,5 +232,85 @@ describe("Stage 5 Auth, Refresh Retry, Connections, and RBAC Settings UI", () =>
     renderWithQuery(<SettingsPage />);
     expect(await screen.findByText(/Read-only settings view/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Add Member/i })).not.toBeInTheDocument();
+  });
+
+  it("launches sandboxed guided demo session and loads onboarding checklist scenarios", async () => {
+    const user = userEvent.setup();
+    const demoWsId = "00000000-0000-4000-8000-000000000077";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/auth/demo")) {
+        return new Response(
+          JSON.stringify({
+            access_token: "demo-jwt-token",
+            token_type: "bearer",
+            expires_in: 1800,
+            active_workspace_id: demoWsId,
+            user: {
+              id: "demo-user",
+              email: "demo-123@demo.querylens.local",
+              full_name: "Interactive Demo Visitor",
+              is_active: true,
+              created_at: "2026-12-02T00:00:00Z",
+              default_workspace_id: demoWsId,
+              workspaces: [
+                {
+                  workspace_id: demoWsId,
+                  name: "Interactive Demo",
+                  slug: "demo-123",
+                  role: "member",
+                },
+              ],
+            },
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.endsWith(`/workspaces/${demoWsId}/seed-demo`) && init?.method === "POST") {
+        return new Response(
+          JSON.stringify({
+            workspace_id: demoWsId,
+            seeded_runs: 3,
+            seeded_recommendations: 4,
+            seeded_saved_queries: 3,
+            seeded_benchmarks: 1,
+          }),
+          { status: 201 },
+        );
+      }
+      if (url.includes("/health/ready")) {
+        return new Response(
+          JSON.stringify({
+            status: "ready",
+            service: "querylens-api",
+            version: "0.1.0",
+            checks: {
+              app_db: { status: "up", latency_ms: 1.0, detail: null },
+              demo_db: { status: "up", latency_ms: 1.0, detail: null },
+              redis: { status: "up", latency_ms: 0.5, detail: null },
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/connections")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ items: [], total_count: 0, page: 1, page_size: 20, total_pages: 1 }),
+        { status: 200 },
+      );
+    });
+
+    renderWithQuery(<DashboardPage />, "/login");
+    await user.click(screen.getByRole("button", { name: /Explore Guided Demo Workspace/i }));
+
+    expect(await screen.findByText(/Guided SQL Optimization Workflow/i)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Load \/ Reset Sample Scenarios/i }));
+
+    expect(
+      await screen.findByText(/Seeded 3 plans, 4 recommendations, 3 saved queries, and 1 benchmark/i),
+    ).toBeInTheDocument();
   });
 });

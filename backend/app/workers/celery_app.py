@@ -24,5 +24,8 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     task_soft_time_limit=45,
     task_time_limit=60,
+    result_expires=3600,
     broker_connection_retry_on_startup=True,
+    worker_cancel_long_running_tasks_on_connection_loss=True,
+    broker_transport_options={"visibility_timeout": 300},
 )

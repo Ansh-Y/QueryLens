@@ -1,8 +1,8 @@
-import { AlertCircle, Database, Lock, Mail, ShieldCheck, User } from "lucide-react";
+import { AlertCircle, Database, Lock, Mail, PlayCircle, ShieldCheck, User } from "lucide-react";
 import { useState } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { formatApiErrorDetail } from "../services/apiClient";
-import { loginAccount, registerAccount } from "../services/authApi";
+import { launchDemoAccount, loginAccount, registerAccount } from "../services/authApi";
 import { useAuthStore } from "../stores/authStore";
 
 interface LoginPageProps {
@@ -192,6 +192,34 @@ export function LoginPage({ initialMode = "login" }: LoginPageProps) {
                 : "Create Account & Workspace"}
           </button>
         </form>
+
+        <div className="border-t border-[var(--ql-border)] pt-4">
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={async () => {
+              setErrorMessage(null);
+              setSubmitting(true);
+              try {
+                const demoSession = await launchDemoAccount();
+                setSession(demoSession);
+                navigate("/", { replace: true });
+              } catch (err) {
+                setErrorMessage(formatApiErrorDetail(err, "Unable to start demo workspace."));
+              } finally {
+                setSubmitting(false);
+              }
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-md border border-sky-500/40 bg-sky-500/10 px-4 py-2 text-xs font-semibold text-sky-300 transition-colors hover:bg-sky-500/20 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <PlayCircle className="h-4 w-4" />
+            Explore Guided Demo Workspace
+          </button>
+          <p className="mt-2 text-center text-[11px] text-[var(--ql-text-muted)]">
+            Creates an isolated sandboxed demo workspace pre-loaded with synthetic benchmark
+            tables, plans, and R1–R10 recommendations. Destructive actions stay disabled.
+          </p>
+        </div>
       </div>
     </div>
   );

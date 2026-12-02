@@ -1,0 +1,116 @@
+# Render Blueprint for QueryLens (API + Celery Worker + Postgres + Key Value)
+# All sensitive credentials use `sync: false` so values are entered securely in Render.
+# Do NOT hardcode passwords, JWT secrets, or Fernet keys in this file.
+
+databases:
+  - name: querylens-app-db
+    plan: free
+    databaseName: querylens_app
+    user: querylens
+
+services:
+  - type: keyvalue
+    name: querylens-redis
+    plan: free
+    maxmemoryPolicy: volatile-lru
+    ipAllowList: []
+
+  - type: web
+    name: querylens-api
+    runtime: docker
+    dockerfilePath: ./infrastructure/docker/backend.prod.Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    preDeployCommand: alembic -c /app/backend/alembic.ini upgrade head
+    dockerCommand: >-
+      uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2
+      --no-access-log --proxy-headers --forwarded-allow-ips *
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: EXPOSE_API_DOCS
+        value: "false"
+      - key: APP_DATABASE_URL
+        fromDatabase:
+          name: querylens-app-db
+          property: connectionString
+      - key: APP_RUNTIME_DATABASE_URL
+        sync: false
+      - key: DEMO_DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: querylens-redis
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          type: keyvalue
+          name: querylens-redis
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          type: keyvalue
+          name: querylens-redis
+          property: connectionString
+      - key: CREDENTIAL_ENCRYPTION_KEY
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: lax
+      - key: CORS_ORIGINS
+        sync: false
+      - key: ALLOWED_TARGET_HOSTS
+        sync: false
+      - key: DEMO_DB_READONLY_PASSWORD
+        sync: false
+
+  - type: worker
+    name: querylens-worker
+    runtime: docker
+    dockerfilePath: ./infrastructure/docker/backend.prod.Dockerfile
+    dockerContext: .
+    plan: starter
+    dockerCommand: >-
+      celery -A app.workers.celery_app:celery_app worker
+      --loglevel=info --concurrency=2 --max-tasks-per-child=200
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: RUN_MIGRATIONS
+        value: "false"
+      - key: APP_DATABASE_URL
+        fromDatabase:
+          name: querylens-app-db
+          property: connectionString
+      - key: APP_RUNTIME_DATABASE_URL
+        sync: false
+      - key: DEMO_DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: querylens-redis
+          property: connectionString
+      - key: CELERY_BROKER_URL
+        fromService:
+          type: keyvalue
+          name: querylens-redis
+          property: connectionString
+      - key: CELERY_RESULT_BACKEND
+        fromService:
+          type: keyvalue
+          name: querylens-redis
+          property: connectionString
+      - key: CREDENTIAL_ENCRYPTION_KEY
+        sync: false
+      - key: JWT_SECRET_KEY
+        sync: false
+      - key: ALLOWED_TARGET_HOSTS
+        sync: false
+      - key: DEMO_DB_READONLY_PASSWORD
+        sync: false

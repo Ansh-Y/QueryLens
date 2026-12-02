@@ -6,6 +6,13 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-tests-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   backend-unit:
     name: Analyzer & Backend Unit Tests
@@ -16,13 +23,24 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: backend/requirements.txt
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
           pip install --no-deps -e ./analyzer
-      - name: Run analyzer tests
-        run: pytest analyzer/tests -v
-      - name: Run backend unit tests with coverage
-        working-directory: backend
-        run: pytest tests -v --cov=app --cov-report=term-missing
+      - name: Run analyzer & backend unit tests with coverage
+        run: |
+          PYTHONPATH=backend pytest analyzer/tests backend/tests -v \
+            --cov=analyzer --cov=backend/app \
+            --cov-report=term-missing \
+            --cov-report=xml:coverage.xml \
+            --junitxml=pytest-unit-report.xml
+      - name: Upload unit test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-unit-reports
+          path: |
+            coverage.xml
+            pytest-unit-report.xml

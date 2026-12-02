@@ -18,6 +18,7 @@ from app.schemas.auth import (
 )
 from app.services.auth_service import (
     build_user_profile,
+    create_demo_session,
     login_user,
     logout_session,
     refresh_session,
@@ -71,6 +72,22 @@ async def auth_login(
 ) -> AuthTokenResponse:
     """Verify credentials, issue short-lived access JWT, and set rotating refresh cookie."""
     return await login_user(session, response, payload, settings)
+
+
+@router.post(
+    "/auth/demo",
+    response_model=AuthTokenResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_auth("auth_demo"))],
+    summary="Launch Sandboxed Demo Workspace",
+)
+async def auth_demo(
+    response: Response,
+    session: AsyncSession = Depends(get_app_db),
+    settings: Settings = Depends(get_settings),
+) -> AuthTokenResponse:
+    """Create an isolated rate-limited demo session pre-populated with real EXPLAIN scenarios."""
+    return await create_demo_session(session, response, settings=settings)
 
 
 @router.post(

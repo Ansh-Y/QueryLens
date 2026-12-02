@@ -1,0 +1,157 @@
+name: Playwright E2E Tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: playwright-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: Chromium End-to-End Verification
+    runs-on: ubuntu-latest
+    services:
+      app-postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: querylens_app
+          POSTGRES_USER: querylens
+          POSTGRES_PASSWORD: ci_app_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U querylens -d querylens_app"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      demo-postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: querylens_demo
+          POSTGRES_USER: demo_admin
+          POSTGRES_PASSWORD: ci_demo_password
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U demo_admin -d querylens_demo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+
+    env:
+      APP_DB_HOST: localhost
+      APP_DB_PORT: 5432
+      APP_DB_NAME: querylens_app
+      APP_DB_USER: querylens
+      APP_DB_PASSWORD: ci_app_password
+      APP_RUNTIME_DB_USER: querylens_runtime
+      APP_RUNTIME_DB_PASSWORD: ci_runtime_password
+      DEMO_DB_HOST: localhost
+      DEMO_DB_PORT: 5433
+      DEMO_DB_NAME: querylens_demo
+      DEMO_DB_READONLY_USER: querylens_readonly
+      DEMO_DB_READONLY_PASSWORD: ci_readonly_password
+      REDIS_URL: redis://localhost:6379/0
+      CELERY_BROKER_URL: redis://localhost:6379/0
+      CELERY_RESULT_BACKEND: redis://localhost:6379/1
+      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      PLAYWRIGHT_BASE_URL: http://localhost:5173
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install Python, Node, and Chromium dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install --no-deps -e ./analyzer
+          npm --prefix frontend ci
+          npx --prefix frontend playwright install --with-deps chromium
+      - name: Generate ephemeral CI encryption and JWT keys
+        run: |
+          FERNET_KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          JWT_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
+          echo "CREDENTIAL_ENCRYPTION_KEY=$FERNET_KEY" >> "$GITHUB_ENV"
+          echo "JWT_SECRET_KEY=$JWT_KEY" >> "$GITHUB_ENV"
+      - name: Seed PostgreSQL databases & run migrations
+        run: |
+          PGPASSWORD=ci_app_password psql -h localhost -p 5432 -U querylens -d querylens_app -v ON_ERROR_STOP=1 <<-EOSQL
+            CREATE EXTENSION IF NOT EXISTS pgcrypto;
+            DO \$\$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'querylens_runtime') THEN
+                CREATE ROLE querylens_runtime WITH LOGIN PASSWORD 'ci_runtime_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+              END IF;
+            END \$\$;
+            REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+            GRANT CONNECT ON DATABASE querylens_app TO querylens_runtime;
+            GRANT USAGE ON SCHEMA public TO querylens_runtime;
+            ALTER DEFAULT PRIVILEGES FOR ROLE querylens IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO querylens_runtime;
+            ALTER DEFAULT PRIVILEGES FOR ROLE querylens IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO querylens_runtime;
+          EOSQL
+          PGPASSWORD=ci_demo_password psql -h localhost -p 5433 -U demo_admin -d querylens_demo -v ON_ERROR_STOP=1 -f database/schema/01_init_demo.sql
+          PGPASSWORD=ci_demo_password psql -h localhost -p 5433 -U demo_admin -d querylens_demo -v ON_ERROR_STOP=1 -f database/seeds/01_seed_smoke.sql
+          PGPASSWORD=ci_demo_password psql -h localhost -p 5433 -U demo_admin -d querylens_demo -v ON_ERROR_STOP=1 <<-EOSQL
+            DO \$\$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'querylens_readonly') THEN
+                CREATE ROLE querylens_readonly WITH LOGIN PASSWORD 'ci_readonly_password' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+              END IF;
+            END \$\$;
+            GRANT CONNECT ON DATABASE querylens_demo TO querylens_readonly;
+            GRANT USAGE ON SCHEMA public TO querylens_readonly;
+            GRANT SELECT ON ALL TABLES IN SCHEMA public TO querylens_readonly;
+          EOSQL
+          alembic -c backend/alembic.ini upgrade head
+      - name: Start API, Celery worker, Vite frontend & execute Playwright tests
+        run: |
+          uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 &
+          API_PID=$!
+          celery -A app.workers.celery_app:celery_app --workdir backend worker --loglevel=info --concurrency=2 &
+          WORKER_PID=$!
+          npm --prefix frontend run dev -- --host 127.0.0.1 --port 5173 &
+          FE_PID=$!
+          trap "kill $API_PID $WORKER_PID $FE_PID || true" EXIT
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/api/v1/health/ready && curl -sf http://127.0.0.1:5173 >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          npm --prefix frontend run test:e2e
+      - name: Upload Playwright report on completion
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-e2e-report
+          path: |
+            frontend/playwright-report
+            frontend/test-results
+          if-no-files-found: ignore

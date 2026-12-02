@@ -1,0 +1,63 @@
+name: Production Deploy (Approval Required)
+
+# Strictly manual dispatch — never triggered automatically by pull requests.
+# Requires a protected GitHub Environment named `production` with required reviewers.
+on:
+  workflow_dispatch:
+    inputs:
+      deploy_target:
+        description: "Approved deployment target (render-vercel or docker-registry)"
+        required: true
+        default: "render-vercel"
+        type: choice
+        options:
+          - render-vercel
+          - docker-registry
+      confirm_migration_backup:
+        description: "Confirm DB snapshot/backup completed before schema migration"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy-production:
+    name: Approved Production Release
+    runs-on: ubuntu-latest
+    environment: production
+    if: inputs.confirm_migration_backup == true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (when registry push selected)
+        if: inputs.deploy_target == 'docker-registry'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and optionally push tagged production images
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: infrastructure/docker/backend.prod.Dockerfile
+          push: ${{ inputs.deploy_target == 'docker-registry' }}
+          tags: |
+            ghcr.io/${{ github.repository }}/querylens-backend:sha-${{ github.sha }}
+            ghcr.io/${{ github.repository }}/querylens-backend:latest
+
+      - name: Trigger approved Render backend deploy hook
+        if: inputs.deploy_target == 'render-vercel'
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "ERROR: Set secrets.RENDER_DEPLOY_HOOK_URL inside protected 'production' environment." >&2
+            exit 1
+          fi
+          curl -sf -X POST "$RENDER_DEPLOY_HOOK_URL"

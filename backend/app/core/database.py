@@ -16,13 +16,22 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 
 
+def _psycopg_connect_args(sslmode: str | None) -> dict[str, str]:
+    if sslmode and sslmode.strip():
+        return {"sslmode": sslmode.strip()}
+    return {}
+
+
 def build_async_app_engine(settings: Settings) -> AsyncEngine:
     """Create the async SQLAlchemy engine for runtime API DB access (enforces RLS)."""
     return create_async_engine(
         settings.app_runtime_database_url,
         pool_pre_ping=True,
-        pool_size=10,
-        max_overflow=20,
+        pool_size=settings.db_pool_size,
+        max_overflow=settings.db_max_overflow,
+        pool_recycle=settings.db_pool_recycle,
+        pool_timeout=settings.db_pool_timeout,
+        connect_args=_psycopg_connect_args(settings.app_db_sslmode),
     )
 
 
@@ -31,8 +40,11 @@ def build_sync_app_engine(settings: Settings) -> Engine:
     return create_engine(
         settings.app_runtime_database_url,
         pool_pre_ping=True,
-        pool_size=5,
-        max_overflow=10,
+        pool_size=max(2, min(settings.db_pool_size, 10)),
+        max_overflow=max(2, min(settings.db_max_overflow, 10)),
+        pool_recycle=settings.db_pool_recycle,
+        pool_timeout=settings.db_pool_timeout,
+        connect_args=_psycopg_connect_args(settings.app_db_sslmode),
     )
 
 
@@ -43,6 +55,9 @@ def build_async_demo_engine(settings: Settings) -> AsyncEngine:
         pool_pre_ping=True,
         pool_size=2,
         max_overflow=2,
+        pool_recycle=settings.db_pool_recycle,
+        pool_timeout=settings.db_pool_timeout,
+        connect_args=_psycopg_connect_args(settings.demo_db_sslmode),
     )
 
 

@@ -5,7 +5,11 @@ from collections.abc import Awaitable, Callable
 
 from fastapi import Depends, HTTPException, Request, status
 
-from app.api.dependencies.workspace import WorkspaceContext, require_header_workspace_role
+from app.api.dependencies.workspace import (
+    WorkspaceContext,
+    require_header_workspace_role,
+    require_path_workspace_role,
+)
 from app.core.config import Settings, get_settings
 from app.core.security import AuthConfigurationError, TokenValidationError, decode_access_token
 from app.services.rate_limit_service import RateLimitDecision, get_rate_limit_service
@@ -127,9 +131,14 @@ def require_workspace_role_with_heavy_limit(
     permission: str,
     *,
     bucket: str,
+    from_path: bool = False,
 ) -> Callable[..., Awaitable[WorkspaceContext]]:
     """Authenticate workspace role AND enforce per-user heavy operation rate limit."""
-    base_dep = require_header_workspace_role(permission)
+    base_dep = (
+        require_path_workspace_role(permission)
+        if from_path
+        else require_header_workspace_role(permission)
+    )
 
     async def _dependency(
         request: Request,

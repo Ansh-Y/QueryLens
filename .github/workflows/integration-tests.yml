@@ -6,9 +6,16 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: integration-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   integration:
-    name: PostgreSQL + Redis + Celery Integration Verification
+    name: PostgreSQL (RLS) + Redis + Celery Live Integration Suite
     runs-on: ubuntu-latest
     services:
       app-postgres:
@@ -49,19 +56,27 @@ jobs:
 
     env:
       APP_DB_HOST: localhost
+      INTEGRATION_APP_DB_HOST: localhost
       APP_DB_PORT: 5432
       APP_DB_NAME: querylens_app
       APP_DB_USER: querylens
       APP_DB_PASSWORD: ci_app_password
+      APP_RUNTIME_DB_USER: querylens_runtime
+      APP_RUNTIME_DB_PASSWORD: ci_runtime_password
       DEMO_DB_HOST: localhost
+      INTEGRATION_DEMO_DB_HOST: localhost
       DEMO_DB_PORT: 5433
+      INTEGRATION_DEMO_DB_PORT: 5433
       DEMO_DB_NAME: querylens_demo
-      DEMO_DB_READONLY_USER: demo_admin
-      DEMO_DB_READONLY_PASSWORD: ci_demo_password
+      DEMO_DB_ADMIN_USER: demo_admin
+      DEMO_DB_ADMIN_PASSWORD: ci_demo_password
+      DEMO_DB_READONLY_USER: querylens_readonly
+      DEMO_DB_READONLY_PASSWORD: ci_readonly_password
       REDIS_URL: redis://localhost:6379/0
       CELERY_BROKER_URL: redis://localhost:6379/0
       CELERY_RESULT_BACKEND: redis://localhost:6379/1
       EXPECT_BENCHMARK_DATASET: "0"
+      RATE_LIMIT_AUTH_REQUESTS: 30
 
     steps:
       - uses: actions/checkout@v4
@@ -69,26 +84,57 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
+          cache-dependency-path: backend/requirements.txt
       - name: Install dependencies and psql client
         run: |
           sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client
           python -m pip install --upgrade pip
           pip install -r backend/requirements.txt
           pip install --no-deps -e ./analyzer
-      - name: Generate ephemeral CI encryption key
+      - name: Generate ephemeral CI encryption and JWT keys
         run: |
-          KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
-          echo "CREDENTIAL_ENCRYPTION_KEY=$KEY" >> "$GITHUB_ENV"
-      - name: Seed demo database schema and smoke data
+          FERNET_KEY=$(python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())")
+          JWT_KEY=$(python -c "import secrets; print(secrets.token_urlsafe(48))")
+          echo "CREDENTIAL_ENCRYPTION_KEY=$FERNET_KEY" >> "$GITHUB_ENV"
+          echo "JWT_SECRET_KEY=$JWT_KEY" >> "$GITHUB_ENV"
+      - name: Initialize control-plane runtime RLS role and demo database
         run: |
+          PGPASSWORD=ci_app_password psql -h localhost -p 5432 -U querylens -d querylens_app -v ON_ERROR_STOP=1 <<-EOSQL
+            CREATE EXTENSION IF NOT EXISTS pgcrypto;
+            DO \$\$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'querylens_runtime') THEN
+                CREATE ROLE querylens_runtime WITH LOGIN PASSWORD 'ci_runtime_password' NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+              END IF;
+            END \$\$;
+            REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+            GRANT CONNECT ON DATABASE querylens_app TO querylens_runtime;
+            GRANT USAGE ON SCHEMA public TO querylens_runtime;
+            ALTER DEFAULT PRIVILEGES FOR ROLE querylens IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO querylens_runtime;
+            ALTER DEFAULT PRIVILEGES FOR ROLE querylens IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO querylens_runtime;
+          EOSQL
+
           PGPASSWORD=ci_demo_password psql -h localhost -p 5433 -U demo_admin -d querylens_demo -v ON_ERROR_STOP=1 -f database/schema/01_init_demo.sql
           PGPASSWORD=ci_demo_password psql -h localhost -p 5433 -U demo_admin -d querylens_demo -v ON_ERROR_STOP=1 -f database/seeds/01_seed_smoke.sql
+          PGPASSWORD=ci_demo_password psql -h localhost -p 5433 -U demo_admin -d querylens_demo -v ON_ERROR_STOP=1 <<-EOSQL
+            DO \$\$
+            BEGIN
+              IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'querylens_readonly') THEN
+                CREATE ROLE querylens_readonly WITH LOGIN PASSWORD 'ci_readonly_password' NOSUPERUSER NOCREATEDB NOCREATEROLE;
+              END IF;
+            END \$\$;
+            REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+            REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+            GRANT CONNECT ON DATABASE querylens_demo TO querylens_readonly;
+            GRANT USAGE ON SCHEMA public TO querylens_readonly;
+            GRANT SELECT ON ALL TABLES IN SCHEMA public TO querylens_readonly;
+          EOSQL
       - name: Run Alembic migrations and verify schema parity
         working-directory: backend
         run: |
           alembic upgrade head
           alembic check
-      - name: Start API and Celery worker and run E2E vertical slice tests
+      - name: Start API and Celery worker and run full integration + live security suites
         run: |
           uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000 &
           API_PID=$!
@@ -99,4 +145,10 @@ jobs:
             if curl -sf http://127.0.0.1:8000/api/v1/health/ready; then break; fi
             sleep 1
           done
-          pytest backend/tests_integration -v
+          PYTHONPATH=backend pytest backend/tests_integration -v --junitxml=pytest-integration-report.xml
+      - name: Publish integration test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-report
+          path: pytest-integration-report.xml

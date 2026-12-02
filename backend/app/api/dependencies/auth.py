@@ -1,5 +1,6 @@
 """Authentication dependency validating JWT bearer tokens and session revocation."""
 
+import secrets
 import uuid
 
 from fastapi import Depends, HTTPException, status
@@ -80,3 +81,24 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
     return user
+
+
+async def require_metrics_access(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    session: AsyncSession = Depends(get_app_db),
+    settings: Settings = Depends(get_settings),
+) -> str:
+    """Authorize Prometheus/telemetry access via dedicated scrape token or user JWT."""
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Metrics authentication required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    configured_token = (settings.metrics_bearer_token or "").strip()
+    if configured_token and secrets.compare_digest(credentials.credentials, configured_token):
+        return "metrics-scraper"
+
+    user = await get_current_user(credentials=credentials, session=session, settings=settings)
+    return str(user.id)

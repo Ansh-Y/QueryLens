@@ -4,6 +4,7 @@ import logging
 import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime
+from time import perf_counter
 from typing import Any
 
 import psycopg
@@ -25,6 +26,7 @@ from app.models.query_plan import QueryPlan
 from app.models.query_run import QueryRun
 from app.models.recommendation import Recommendation
 from app.services.cache_service import get_cache_service
+from app.services.metrics_service import get_metrics_registry
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -259,6 +261,24 @@ def _load_workspace_fingerprint_stats(
     max_retries=3,
 )
 def analyze_query_task(
+    self: Task,
+    query_run_id: str,
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
+    """Execute EXPLAIN analysis task and record non-sensitive worker outcome metrics."""
+    start = perf_counter()
+    result = _run_analyze_query_task(self, query_run_id, workspace_id)
+    outcome = result.get("status")
+    if outcome in {"completed", "failed", "timed_out"}:
+        get_metrics_registry().record_worker_task_sync(
+            get_settings().redis_url,
+            status=str(outcome),
+            duration_ms=(perf_counter() - start) * 1000.0,
+        )
+    return result
+
+
+def _run_analyze_query_task(
     self: Task,
     query_run_id: str,
     workspace_id: str | None = None,
