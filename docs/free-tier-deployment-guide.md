@@ -10,9 +10,9 @@
 |---|---|---|
 | **Frontend** | Render Static Site (`plan: free`) | `infrastructure/deploy/render.free.yaml` (`querylens-web`) |
 | **Backend API** | Render Free Web Service (`free_demo` mode, `UVICORN_WORKERS=1`) | `infrastructure/deploy/render.free.yaml` (`querylens-api`) |
-| **Control Plane DB** | Neon Free Project #1 (`querylens_app`, 1 GB max) | `database/setup/neon_init_app.sql` + `alembic upgrade head` |
+| **Control Plane DB** | Neon Free Project #1 (`querylens_app`, 1 GB max) | `database/setup/neon_init_app.sql` + `RUN_MIGRATIONS=true` / `alembic upgrade head` |
 | **Demo Target DB** | Neon Free Project #2 (`querylens_demo`, `80 MB` dataset) | `database/schema/01_init_demo.sql` + `02_seed_benchmark.sql` + `database/setup/neon_init_demo.sql` |
-| **Redis (Optional)** | Upstash Free (`rediss://`, Cache L2 + Rate Limiter; Celery **OFF**) | `REDIS_ENABLED=true` or set `REDIS_ENABLED=false` for pure L1/in-memory fallback |
+| **Redis (Optional)** | None (`REDIS_ENABLED=false` default) or Upstash Free (`rediss://`) | L1 LRU + in-memory rate limit default; enable `REDIS_ENABLED=true` when attaching Upstash |
 
 ---
 
@@ -42,7 +42,7 @@ Confirm every item manually before clicking Deploy:
      -v runtime_password='REPLACE_WITH_GENERATED_RUNTIME_PASSWORD' \
      -f database/setup/neon_init_app.sql
    ```
-4. Apply Alembic migrations cleanly from local workstation (or let `preDeployCommand` run on Render):
+4. Apply Alembic migrations cleanly from local workstation before deploy (note: Render's `plan: free` does not support `preDeployCommand`, so `render.free.yaml` runs idempotent boot migrations via `RUN_MIGRATIONS=true` in `entrypoint-backend.sh` as well):
    ```bash
    APP_DATABASE_URL="$NEON_APP_ADMIN_URL" .venv/bin/alembic -c backend/alembic.ini upgrade head
    APP_DATABASE_URL="$NEON_APP_ADMIN_URL" .venv/bin/alembic -c backend/alembic.ini check
@@ -68,11 +68,11 @@ Confirm every item manually before clicking Deploy:
 
 ## Step 2 — Configure Upstash Free Redis (Optional)
 
-- **Option 1 (Upstash Free TLS)**:
-  1. Create a **Free** Redis database in the same region as your Render service (e.g., US-East / Oregon / Frankfurt).
-  2. Copy its **`rediss://default:<password>@<host>:6379`** URI into Render's `REDIS_URL`, keeping `REDIS_ENABLED=true` and `CELERY_ENABLED=false`.
-- **Option 2 (Zero External Redis — Maximum `$0` Simplicity)**:
-  1. Set `REDIS_ENABLED=false`, leave `REDIS_URL=` empty, keep `RATE_LIMIT_IN_MEMORY_FALLBACK=true`. Caching stays active via per-process L1 `LRUCache`.
+- **Option 1 (Zero External Redis — Maximum `$0` Simplicity, Default)**:
+  1. Keep `REDIS_ENABLED=false` (default in `render.free.yaml`), leave `REDIS_URL` unset, keep `RATE_LIMIT_IN_MEMORY_FALLBACK=true`. Caching stays active via per-process L1 `LRUCache` and rate limiting uses bounded single-node LRU-evicted sliding windows.
+- **Option 2 (Upstash Free TLS)**:
+  1. Create a **Free** Redis database in the same region as your Render service (e.g., US-East / Oregon / Frankfurt) with Auto-Upgrade disabled.
+  2. Copy its **`rediss://default:<password>@<host>:6379`** URI into Render's `REDIS_URL`, set **`REDIS_ENABLED=true`**, and keep `CELERY_ENABLED=false`.
 
 ---
 
@@ -81,10 +81,18 @@ Confirm every item manually before clicking Deploy:
 1. **Pre-Flight Local Build Check**: Confirm local QA passes (`make lint`, `make test`, `cd frontend && npm run build`).
 2. When approved, push your repository to GitHub (`git push origin main`).
 3. In Render Dashboard -> **New** -> **Blueprint** -> select your GitHub repository and **explicitly specify Blueprint path**: `infrastructure/deploy/render.free.yaml`.
-4. Populate all `sync: false` secrets listed in [Free-Tier Environment Variables](free-tier-environment-variables.md) inside Render:
-   - First deploy `querylens-api` to get its assigned URL (`https://<api-service>.onrender.com`).
-   - Update `querylens-api`'s `CORS_ORIGINS=https://<web-service>.onrender.com` (once `querylens-web` URL is assigned).
-   - Set `querylens-web`'s `VITE_API_BASE_URL=https://<api-service>.onrender.com/api/v1` and trigger a manual static build.
+4. Populate all `sync: false` secrets listed in [Free-Tier Environment Variables](free-tier-environment-variables.md) inside Render, then choose **one** of these cookie architectures:
+   - **Recommended for Safari / iOS / Strict Tracking Protection (Same-Origin Rewrite Proxy — `$0`, no domain purchase needed)**:
+     1. After `querylens-api` gets its assigned URL (`https://<api-service>.onrender.com`), open `querylens-web` -> **Redirects/Rewrites** in Render Dashboard and add a **Rewrite** rule **above** `/* -> /index.html`:
+        - Source: `/api/*`
+        - Destination: `https://<api-service>.onrender.com/api/*`
+        - Action: **Rewrite**
+     2. Set `querylens-web` `VITE_API_BASE_URL=/api/v1` and trigger a manual static build.
+     3. Set `querylens-api` `CORS_ORIGINS=https://<web-service>.onrender.com` and `COOKIE_SAMESITE=lax` (`COOKIE_SECURE=true`). Because requests stay first-party to `<web-service>.onrender.com`, Safari ITP preserves refresh cookies across reloads.
+   - **Direct Cross-Origin (`*.onrender.com`) Fallback**:
+     1. Set `querylens-api` `CORS_ORIGINS=https://<web-service>.onrender.com` and keep `COOKIE_SAMESITE=none`, `COOKIE_SECURE=true`.
+     2. Set `querylens-web` `VITE_API_BASE_URL=https://<api-service>.onrender.com/api/v1` and trigger a manual static build.
+     3. Note: Chrome/Edge/Firefox (standard) work cleanly; **Safari ITP / iOS WebKit and strict 3rd-party cookie blockers drop `*.onrender.com` cross-site refresh cookies on tab reload**. (Sibling custom subdomains like `app.<your-domain>` + `api.<your-domain>` also avoid PSL 3rd-party blocking if you already own a domain.)
 
 ---
 

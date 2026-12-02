@@ -4,7 +4,7 @@ import logging
 import math
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -61,12 +61,20 @@ class RateLimitDecision:
     backend_unavailable: bool = False
 
 
+@dataclass(slots=True)
+class _InMemoryWindow:
+    timestamps: deque[int]
+    blocked: bool = False
+
+
 class RateLimitService:
     """Distributed Redis sliding-window rate limiter with single-node memory fallback."""
 
+    _MAX_IN_MEMORY_KEYS = 5000
+
     def __init__(self) -> None:
         self._mem_lock = Lock()
-        self._mem_windows: dict[str, deque[int]] = defaultdict(deque)
+        self._mem_windows: OrderedDict[str, _InMemoryWindow] = OrderedDict()
 
     def reset_in_memory(self) -> None:
         """Clear local fallback rate-limit buckets (used in tests)."""
@@ -85,13 +93,36 @@ class RateLimitService:
         window_ms = max(1000, int(window_seconds * 1000))
         cutoff = now_ms - window_ms
         with self._mem_lock:
-            # Cap cardinality to prevent unbounded memory growth under DDoS in single-node mode
-            if len(self._mem_windows) > 5000 and redis_key not in self._mem_windows:
-                self._mem_windows.clear()
-            bucket = self._mem_windows[redis_key]
+            entry = self._mem_windows.get(redis_key)
+            if entry is None:
+                # Reclaim expired buckets first, then oldest unblocked buckets so flood
+                # probes cannot evict actively throttled attackers from memory.
+                while len(self._mem_windows) >= self._MAX_IN_MEMORY_KEYS:
+                    evict_key: str | None = None
+                    unblocked_key: str | None = None
+                    for idx, (cand_key, cand_entry) in enumerate(self._mem_windows.items()):
+                        if not cand_entry.timestamps or cand_entry.timestamps[-1] <= cutoff:
+                            evict_key = cand_key
+                            break
+                        if unblocked_key is None and not cand_entry.blocked:
+                            unblocked_key = cand_key
+                        if idx >= 256 and unblocked_key is not None:
+                            break
+                    target_key = evict_key or unblocked_key
+                    if target_key is not None:
+                        del self._mem_windows[target_key]
+                    else:
+                        self._mem_windows.popitem(last=False)
+                entry = _InMemoryWindow(timestamps=deque(), blocked=False)
+                self._mem_windows[redis_key] = entry
+            else:
+                self._mem_windows.move_to_end(redis_key)
+
+            bucket = entry.timestamps
             while bucket and bucket[0] <= cutoff:
                 bucket.popleft()
             if len(bucket) >= limit:
+                entry.blocked = True
                 retry_ms = max(1000, bucket[0] + window_ms - now_ms)
                 reset_sec = max(1, math.ceil(retry_ms / 1000))
                 return RateLimitDecision(
@@ -102,6 +133,7 @@ class RateLimitService:
                     retry_after_seconds=reset_sec,
                     degraded=degraded,
                 )
+            entry.blocked = False
             bucket.append(now_ms)
             remaining = max(0, limit - len(bucket))
             return RateLimitDecision(
@@ -195,6 +227,13 @@ class RateLimitService:
                     retry_after_seconds=window_seconds,
                     degraded=True,
                     backend_unavailable=True,
+                )
+            if settings.rate_limit_in_memory_fallback:
+                return self._check_in_memory(
+                    redis_key=redis_key,
+                    limit=limit,
+                    window_seconds=window_seconds,
+                    degraded=True,
                 )
             return RateLimitDecision(
                 allowed=True,

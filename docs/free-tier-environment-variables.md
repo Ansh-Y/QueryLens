@@ -10,21 +10,22 @@
 |---|---|---|---|
 | `APP_ENV` | Yes | `production` | Enables fail-fast production startup checks (`validate_production_settings`) |
 | `EXPOSE_API_DOCS` | Yes | `false` | Disables `/docs`, `/redoc`, and `/openapi.json` publicly in production |
+| `RUN_MIGRATIONS` | Recommended | `true` | Runs idempotent `alembic upgrade head` in `entrypoint-backend.sh` (replaces `preDeployCommand`, unsupported on Render Free) |
 | `UVICORN_WORKERS` | Yes | `1` | Keeps memory footprint comfortably under Render Free's `512 MB` cap |
 | `QUERY_EXECUTION_MODE` | Yes | `free_demo` | Runs bounded inline PostgreSQL `EXPLAIN` instead of dispatching to Celery |
 | `CELERY_ENABLED` | Yes | `false` | Disables Celery broker connections & pings (`/health/worker` reports `disabled`) |
-| `FREE_DEMO_MAX_CONCURRENT_JOBS` | No (`2`) | `2` | Caps concurrent inline `EXPLAIN` jobs via per-loop `asyncio.Semaphore` |
-| `FREE_DEMO_JOB_TIMEOUT_SECONDS` | No (`15`) | `15` | Hard asyncio timeout per inline demo analysis before marking `timed_out` |
-| `APP_DATABASE_URL` | Yes | `postgresql://querylens:<OWNER_PW>@ep-app.aws.neon.tech/querylens_app?sslmode=require` | Owner connection used **only** for `preDeployCommand` Alembic migrations |
+| `FREE_DEMO_MAX_CONCURRENT_JOBS` | No (`2`) | `2` | Caps concurrent inline `EXPLAIN` threads via bounded `ThreadPoolExecutor` + `asyncio.Semaphore` |
+| `FREE_DEMO_JOB_TIMEOUT_SECONDS` | No (`15`) | `15` | Hard timeout canceling active `psycopg` query & preventing late completion overwrite |
+| `APP_DATABASE_URL` | Yes | `postgresql://querylens:<OWNER_PW>@ep-app.aws.neon.tech/querylens_app?sslmode=require` | Owner connection used for boot/CLI Alembic migrations |
 | `APP_RUNTIME_DATABASE_URL` | Yes | `postgresql://querylens_runtime:<RT_PW>@ep-app.aws.neon.tech/querylens_app?sslmode=require` | Non-superuser `NOSUPERUSER` role enforced by API runtime for PostgreSQL RLS |
 | `DEMO_DATABASE_URL` | Yes | `postgresql://querylens_readonly:<RO_PW>@ep-demo.aws.neon.tech/querylens_demo?sslmode=require` | Read-only connection parsed automatically into starter workspace `DBConnection` |
-| `DB_POOL_SIZE` | No (`3`) | `3` | Conservative pool size suited for Neon Free + `512 MB` RAM |
+| `DB_POOL_SIZE` | No (`3`) | `3` | Conservative pool size suited for Neon Free + `512 MB` RAM (`connect_timeout=10s` built-in) |
 | `DB_MAX_OVERFLOW` | No (`5`) | `5` | Bounded burst SQLAlchemy connections |
 | `DB_POOL_RECYCLE` | No (`300`) | `300` | Recycles idle sockets before Neon's 5-minute compute suspend timeout |
-| `REDIS_ENABLED` | Yes | `true` (Upstash) or `false` (L1 fallback) | Toggles optional Upstash Redis cleanly without health-check failures |
+| `REDIS_ENABLED` | Yes | `false` (default) or `true` (Upstash) | Defaults `false` so blueprint boots clean without Redis; flip to `true` when providing `REDIS_URL` |
 | `REDIS_URL` | If `REDIS_ENABLED=true` | `rediss://default:<UPSTASH_TOKEN>@<HOST>.upstash.io:6379` | TLS connection string for Redis rate limiter + L2 cache (not Celery) |
 | `RATE_LIMIT_ENABLED` | Yes | `true` | Keeps auth & API rate limiting active |
-| `RATE_LIMIT_IN_MEMORY_FALLBACK` | No (`true`) | `true` | Provides single-node sliding-window rate limits if `REDIS_ENABLED=false` |
+| `RATE_LIMIT_IN_MEMORY_FALLBACK` | No (`true`) | `true` | Bounded LRU (5,000-key) in-memory sliding windows used when Redis is disabled or errors cleanly |
 | `TRUSTED_PROXY_IPS` | Recommended | `10.0.0.0/8,172.16.0.0/12` | CIDR proxy subnets permitted to unwrap `X-Forwarded-For` right-to-left |
 | `CREDENTIAL_ENCRYPTION_KEY` | Yes | `<FERNET_KEY>` | Encrypts stored DB passwords; generate locally via `Fernet.generate_key()` |
 | `JWT_SECRET_KEY` | Yes | `<AUTO_OR_48_BYTE_RANDOM>` | Signing key (`>= 32` bytes) for HS256 access tokens (`generateValue: true` supported) |

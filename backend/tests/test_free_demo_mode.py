@@ -1,5 +1,8 @@
 """Unit tests for $0/month free-demo execution mode, Upstash/Redis fallback, CSRF & CIDR proxy."""
 
+import asyncio
+import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -8,18 +11,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from cryptography.fernet import Fernet
 from httpx import AsyncClient
+from redis.exceptions import ConnectionError as RedisConnectionError
 from starlette.requests import Request
 
 from app.api.dependencies.rate_limit import extract_client_ip
 from app.core.config import Settings, get_settings
-from app.core.database import get_app_db
+from app.core.database import _psycopg_connect_args, get_app_db
 from app.core.security import AuthConfigurationError, CredentialCipher, validate_production_settings
 from app.main import app
 from app.schemas.query import QueryAnalyzeRequest
 from app.services.cache_service import CacheService
 from app.services.health_service import check_readiness
-from app.services.query_service import submit_query_analysis
+from app.services.query_service import _get_free_demo_runtime, submit_query_analysis
 from app.services.rate_limit_service import RateLimitService
+from app.workers.tasks import FreeDemoCancellationToken, _run_analyze_query_task
 
 
 def _free_settings(**overrides: object) -> Settings:
@@ -126,18 +131,26 @@ async def test_free_demo_submit_runs_inline_without_celery_and_enforces_timeout(
     assert resp.celery_task_id is None
     assert resp.query_run_id == run_id
 
-    # Verify bounded timeout marks QueryRun timed_out cleanly without hanging HTTP worker
+    # Verify real asyncio.wait_for timeout cancels token, marks timed_out,
+    # holds semaphore slot until thread exits, and prevents late completion overwrite.
     fake_run.status = "running"
-    slow_settings = _free_settings(free_demo_job_timeout_seconds=5)
+    slow_settings = _free_settings(free_demo_max_concurrent_jobs=1)
+    slow_settings.free_demo_job_timeout_seconds = 0.1  # type: ignore[assignment]
+    started_event = threading.Event()
+    release_event = threading.Event()
+    captured_tokens: list[FreeDemoCancellationToken] = []
 
-    def _slow_inline(_q: str, _w: str) -> dict[str, str]:
-        return {"status": "completed"}
-
-    async def _fake_wait_for(coro, *, timeout=None):  # type: ignore[no-untyped-def]
-        if timeout == float(5):
-            coro.close()
-            raise TimeoutError()
-        return await coro
+    def _slow_cancellable_inline(
+        _q: str,
+        _w: str,
+        *,
+        cancel_token: FreeDemoCancellationToken | None = None,
+    ) -> dict[str, str]:
+        if cancel_token is not None:
+            captured_tokens.append(cancel_token)
+        started_event.set()
+        release_event.wait(timeout=2.0)
+        return {"status": "timed_out"}
 
     with (
         patch(
@@ -147,9 +160,8 @@ async def test_free_demo_submit_runs_inline_without_celery_and_enforces_timeout(
         patch("app.services.query_service.create_query_run", new=AsyncMock(return_value=fake_run)),
         patch(
             "app.services.query_service.execute_query_analysis_sync",
-            side_effect=_slow_inline,
+            side_effect=_slow_cancellable_inline,
         ),
-        patch("app.services.query_service.asyncio.wait_for", side_effect=_fake_wait_for),
         patch("app.services.query_service._mark_run_failed") as mock_mark_failed,
     ):
         await submit_query_analysis(
@@ -158,8 +170,18 @@ async def test_free_demo_submit_runs_inline_without_celery_and_enforces_timeout(
             QueryAnalyzeRequest(sql="SELECT id FROM orders LIMIT 5", connection_id=conn_id),
             workspace_id=ws_id,
         )
-    mock_mark_failed.assert_called_once()
-    assert mock_mark_failed.call_args[0][1] == "timed_out"
+        assert started_event.is_set()
+        assert len(captured_tokens) == 1
+        assert captured_tokens[0].is_cancelled is True
+        mock_mark_failed.assert_called_once()
+        assert mock_mark_failed.call_args[0][1] == "timed_out"
+
+        # Semaphore remains occupied until slow worker thread finishes cleanly
+        runtime = _get_free_demo_runtime(1)
+        assert runtime.semaphore.locked() is True
+        release_event.set()
+        await asyncio.sleep(0.05)
+        assert runtime.semaphore.locked() is False
 
 
 async def test_redis_disabled_mode_uses_l1_cache_in_memory_limiter_and_clean_health(
@@ -277,3 +299,273 @@ async def test_cross_origin_refresh_csrf_and_production_invariants(
         validate_production_settings(_free_settings(allowed_target_hosts=""))
     with pytest.raises(AuthConfigurationError):
         validate_production_settings(_free_settings(cookie_secure=False, cookie_samesite="none"))
+
+
+async def test_slow_free_demo_sql_does_not_block_concurrent_health_requests(
+    api_client: AsyncClient,
+) -> None:
+    settings = _free_settings(free_demo_max_concurrent_jobs=1, free_demo_job_timeout_seconds=5)
+    ws_id = uuid.uuid4()
+    conn_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    fake_conn = SimpleNamespace(
+        id=conn_id,
+        workspace_id=ws_id,
+        host="ep-demo.aws.neon.tech",
+        port=5432,
+        database_name="querylens_demo",
+        username="querylens_readonly",
+        encrypted_password="enc",
+        is_demo=True,
+        is_active=True,
+    )
+    fake_run = SimpleNamespace(
+        id=run_id,
+        workspace_id=ws_id,
+        connection_id=conn_id,
+        status="running",
+        sql_fingerprint="fp-slow",
+        celery_task_id=None,
+    )
+    session = AsyncMock()
+    session.commit = AsyncMock()
+    session.refresh = AsyncMock()
+
+    worker_entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def _blocking_db_work(_q: str, _w: str) -> dict[str, str]:
+        loop.call_soon_threadsafe(worker_entered.set)
+        time.sleep(0.35)
+        fake_run.status = "completed"
+        return {"status": "completed"}
+
+    app.dependency_overrides[get_settings] = lambda: settings
+    try:
+        with (
+            patch(
+                "app.services.query_service.resolve_approved_connection",
+                new=AsyncMock(return_value=fake_conn),
+            ),
+            patch(
+                "app.services.query_service.create_query_run",
+                new=AsyncMock(return_value=fake_run),
+            ),
+            patch(
+                "app.services.query_service.execute_query_analysis_sync",
+                side_effect=_blocking_db_work,
+            ),
+        ):
+            slow_task = asyncio.create_task(
+                submit_query_analysis(
+                    session,
+                    settings,
+                    QueryAnalyzeRequest(sql="SELECT id FROM orders LIMIT 5", connection_id=conn_id),
+                    workspace_id=ws_id,
+                )
+            )
+            await asyncio.wait_for(worker_entered.wait(), timeout=2.0)
+
+            t0 = time.perf_counter()
+            for _ in range(5):
+                health_resp = await api_client.get("/api/v1/health")
+                assert health_resp.status_code == 200
+            elapsed_health = time.perf_counter() - t0
+            assert elapsed_health < 0.25, f"Health endpoint blocked by sync job ({elapsed_health}s)"
+
+            result = await slow_task
+            assert result.status == "completed"
+    finally:
+        app.dependency_overrides.clear()
+
+
+async def test_cancellation_token_cancels_psycopg_and_guards_late_completion() -> None:
+    token = FreeDemoCancellationToken()
+    fake_psycopg_conn = MagicMock()
+    token.set_active_connection(fake_psycopg_conn)
+    token.cancel()
+    fake_psycopg_conn.cancel.assert_called_once()
+
+    # Late worker arrival after cancellation must abort immediately before writing completed
+    late_res = _run_analyze_query_task(
+        str(uuid.uuid4()),
+        str(uuid.uuid4()),
+        cancel_token=token,
+    )
+    assert late_res["status"] == "timed_out"
+
+    # asyncio.CancelledError during inline execution triggers cancel() and marks failed
+    settings = _free_settings(free_demo_max_concurrent_jobs=1, free_demo_job_timeout_seconds=10)
+    ws_id = uuid.uuid4()
+    conn_id = uuid.uuid4()
+    run_id = uuid.uuid4()
+    fake_conn = SimpleNamespace(
+        id=conn_id,
+        workspace_id=ws_id,
+        host="ep-demo.aws.neon.tech",
+        port=5432,
+        database_name="querylens_demo",
+        username="querylens_readonly",
+        encrypted_password="enc",
+        is_demo=True,
+        is_active=True,
+    )
+    fake_run = SimpleNamespace(
+        id=run_id,
+        workspace_id=ws_id,
+        connection_id=conn_id,
+        status="queued",
+        sql_fingerprint="fp-cancel",
+        celery_task_id=None,
+    )
+    session = AsyncMock()
+    session.commit = AsyncMock()
+    session.refresh = AsyncMock()
+
+    entered = threading.Event()
+    release = threading.Event()
+    tokens: list[FreeDemoCancellationToken] = []
+
+    def _cancellable_block(
+        _q: str,
+        _w: str,
+        *,
+        cancel_token: FreeDemoCancellationToken | None = None,
+    ) -> dict[str, str]:
+        if cancel_token is not None:
+            tokens.append(cancel_token)
+        entered.set()
+        release.wait(timeout=2.0)
+        return {"status": "failed"}
+
+    with (
+        patch(
+            "app.services.query_service.resolve_approved_connection",
+            new=AsyncMock(return_value=fake_conn),
+        ),
+        patch("app.services.query_service.create_query_run", new=AsyncMock(return_value=fake_run)),
+        patch(
+            "app.services.query_service.execute_query_analysis_sync",
+            side_effect=_cancellable_block,
+        ),
+        patch("app.services.query_service._mark_run_failed") as mock_mark_failed,
+    ):
+        task = asyncio.create_task(
+            submit_query_analysis(
+                session,
+                settings,
+                QueryAnalyzeRequest(sql="SELECT id FROM orders LIMIT 5", connection_id=conn_id),
+                workspace_id=ws_id,
+            )
+        )
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert tokens[0].is_cancelled is True
+        mock_mark_failed.assert_called_once()
+        assert mock_mark_failed.call_args[0][1] == "failed"
+        release.set()
+        await asyncio.sleep(0.05)
+
+
+async def test_in_memory_rate_limiter_lru_eviction_concurrency_and_redis_fallback() -> None:
+    limiter = RateLimitService()
+    settings = _free_settings()
+
+    # Exhaust attacker bucket -> blocked
+    assert (
+        await limiter.check_limit(
+            settings, bucket="auth_login", subject_key="ip:attacker", limit=2, window_seconds=60
+        )
+    ).allowed is True
+    assert (
+        await limiter.check_limit(
+            settings, bucket="auth_login", subject_key="ip:attacker", limit=2, window_seconds=60
+        )
+    ).allowed is True
+    assert (
+        await limiter.check_limit(
+            settings, bucket="auth_login", subject_key="ip:attacker", limit=2, window_seconds=60
+        )
+    ).allowed is False
+
+    # Flood >5000 unrelated keys: LRU eviction MUST NOT flush active blocked attacker window
+    for idx in range(5050):
+        await limiter.check_limit(
+            settings, bucket="api", subject_key=f"ip:flood-{idx}", limit=5, window_seconds=60
+        )
+    assert len(limiter._mem_windows) <= limiter._MAX_IN_MEMORY_KEYS
+    still_blocked = await limiter.check_limit(
+        settings, bucket="auth_login", subject_key="ip:attacker", limit=2, window_seconds=60
+    )
+    assert still_blocked.allowed is False
+
+    # Concurrent calls cannot race past sliding-window limit
+    decisions = await asyncio.gather(
+        *[
+            limiter.check_limit(
+                settings,
+                bucket="heavy",
+                subject_key="user:concurrent-u1",
+                limit=5,
+                window_seconds=60,
+            )
+            for _ in range(20)
+        ]
+    )
+    assert sum(1 for d in decisions if d.allowed) == 5
+    assert sum(1 for d in decisions if not d.allowed) == 15
+
+    # When Upstash/Redis raises RedisError, rate_limit_in_memory_fallback preserves enforcement
+    redis_settings = _free_settings(
+        redis_enabled=True, redis_url="rediss://default:pw@ex.upstash.io:6379"
+    )
+
+    @asynccontextmanager
+    async def _broken_redis(_settings: Settings):  # type: ignore[no-untyped-def]
+        raise RedisConnectionError("upstash command quota reached")
+        yield  # pragma: no cover
+
+    with patch.object(limiter, "_redis_client", side_effect=_broken_redis):
+        f1 = await limiter.check_limit(
+            redis_settings, bucket="auth_demo", subject_key="ip:9.9.9.9", limit=1, window_seconds=60
+        )
+        f2 = await limiter.check_limit(
+            redis_settings, bucket="auth_demo", subject_key="ip:9.9.9.9", limit=1, window_seconds=60
+        )
+    assert f1.allowed is True and f1.degraded is True
+    assert f2.allowed is False and f2.degraded is True
+
+
+def test_neon_connect_args_and_render_free_blueprint_safety() -> None:
+    from pathlib import Path
+
+    import yaml
+
+    assert _psycopg_connect_args("require") == {"connect_timeout": 10, "sslmode": "require"}
+    assert _psycopg_connect_args(None) == {"connect_timeout": 10}
+
+    bp_path = Path(__file__).resolve().parents[2] / "infrastructure" / "deploy" / "render.free.yaml"
+    data = yaml.safe_load(bp_path.read_text(encoding="utf-8"))
+    assert "databases" not in data
+    services = data["services"]
+    assert len(services) == 2
+
+    api_svc = next(s for s in services if s["name"] == "querylens-api")
+    web_svc = next(s for s in services if s["name"] == "querylens-web")
+    assert api_svc["plan"] == "free"
+    assert "preDeployCommand" not in api_svc
+    assert "disk" not in api_svc and "disks" not in api_svc
+    assert web_svc["runtime"] == "static"
+    assert all(s.get("type") != "worker" for s in services)
+
+    env_map = {item["key"]: item.get("value") for item in api_svc["envVars"]}
+    assert env_map["QUERY_EXECUTION_MODE"] == "free_demo"
+    assert env_map["CELERY_ENABLED"] == "false"
+    assert env_map["REDIS_ENABLED"] == "false"
+    assert env_map["RUN_MIGRATIONS"] == "true"
+    assert env_map["COOKIE_SECURE"] == "true"
+    assert env_map["COOKIE_SAMESITE"] == "none"
+    assert env_map["TRUSTED_PROXY_IPS"] == "10.0.0.0/8,172.16.0.0/12"

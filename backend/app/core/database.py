@@ -16,10 +16,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from app.core.config import Settings, get_settings
 
 
-def _psycopg_connect_args(sslmode: str | None) -> dict[str, str]:
+def _psycopg_connect_args(sslmode: str | None) -> dict[str, object]:
+    args: dict[str, object] = {"connect_timeout": 10}
     if sslmode and sslmode.strip():
-        return {"sslmode": sslmode.strip()}
-    return {}
+        args["sslmode"] = sslmode.strip()
+    return args
 
 
 def build_async_app_engine(settings: Settings) -> AsyncEngine:

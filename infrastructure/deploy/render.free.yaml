@@ -2,9 +2,10 @@
 # External Free Services Required (configure via `sync: false` in Render Dashboard):
 #   - Neon Free Project #1 -> APP_DATABASE_URL (owner, migrations) & APP_RUNTIME_DATABASE_URL (querylens_runtime)
 #   - Neon Free Project #2 -> DEMO_DATABASE_URL (querylens_readonly synthetic target dataset)
-#   - Upstash Free Redis (Optional, rediss://...) -> REDIS_URL (Cache + Rate Limit ONLY; Celery disabled)
+#   - Upstash Free Redis (Optional, rediss://...) -> set REDIS_ENABLED=true + REDIS_URL (Cache + Rate Limit ONLY; Celery disabled)
 #
-# COST SAFETY: Zero paid databases, zero persistent disks, and zero Render Background Workers.
+# COST SAFETY: Zero paid databases, zero persistent disks, zero Render Background Workers,
+#              and zero `preDeployCommand` (unsupported on Render Free plan).
 
 services:
   - type: web
@@ -14,12 +15,13 @@ services:
     dockerContext: .
     plan: free
     healthCheckPath: /health
-    preDeployCommand: alembic -c /app/backend/alembic.ini upgrade head
     envVars:
       - key: APP_ENV
         value: production
       - key: EXPOSE_API_DOCS
         value: "false"
+      - key: RUN_MIGRATIONS
+        value: "true"
       - key: UVICORN_WORKERS
         value: "1"
       - key: QUERY_EXECUTION_MODE
@@ -39,7 +41,7 @@ services:
       - key: DB_POOL_TIMEOUT
         value: "30"
       - key: REDIS_ENABLED
-        value: "true"
+        value: "false"
       - key: REDIS_URL
         sync: false
       - key: RATE_LIMIT_ENABLED
@@ -51,7 +53,7 @@ services:
       - key: RATE_LIMIT_AUTH_FAIL_CLOSED
         value: "false"
       - key: TRUSTED_PROXY_IPS
-        sync: false
+        value: 10.0.0.0/8,172.16.0.0/12
       - key: APP_DATABASE_URL
         sync: false
       - key: APP_RUNTIME_DATABASE_URL

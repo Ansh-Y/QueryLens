@@ -1,8 +1,10 @@
 """Celery worker background tasks for QueryLens health, EXPLAIN, and recommendation generation."""
 
 import logging
+import threading
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import asdict
 from datetime import UTC, datetime
 from time import perf_counter
@@ -31,6 +33,40 @@ from app.services.metrics_service import get_metrics_registry
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+
+
+class QueryAnalysisCancelledError(Exception):
+    """Raised when inline free-demo analysis is cancelled before or during execution."""
+
+
+class FreeDemoCancellationToken:
+    """Thread-safe cancellation signal + active psycopg handle for inline free_demo runs."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self._lock = threading.Lock()
+        self._active_conn: psycopg.Connection[Any] | None = None
+
+    @property
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def set_active_connection(self, conn: psycopg.Connection[Any] | None) -> None:
+        should_cancel = False
+        with self._lock:
+            self._active_conn = conn
+            should_cancel = conn is not None and self._event.is_set()
+        if should_cancel and conn is not None:
+            with suppress(Exception):
+                conn.cancel()
+
+    def cancel(self) -> None:
+        self._event.set()
+        with self._lock:
+            conn = self._active_conn
+        if conn is not None:
+            with suppress(Exception):
+                conn.cancel()
 
 
 @celery_app.task(name="querylens.health.ping")
@@ -95,8 +131,12 @@ def _execute_demo_explain_json(
     normalized_sql: str,
     settings: Settings,
     tables: list[str] | None = None,
+    *,
+    cancel_token: FreeDemoCancellationToken | None = None,
 ) -> tuple[Any, dict[str, TableStatistics], dict[str, list[IndexDefinition]]]:
     """Connect to the allowlisted demo DB as querylens_readonly and run EXPLAIN + catalog read."""
+    if cancel_token is not None and cancel_token.is_cancelled:
+        raise QueryAnalysisCancelledError("Analysis cancelled before connecting to demo database.")
     if not connection.is_active or not connection.is_demo:
         raise ValueError("Connection is inactive or not an approved demo database.")
     if connection.host.lower() not in settings.allowed_target_hosts_set:
@@ -109,40 +149,45 @@ def _execute_demo_explain_json(
     cipher = CredentialCipher(settings.credential_encryption_key)
     password = cipher.decrypt(connection.encrypted_password)
 
-    with (
-        psycopg.connect(
-            host=connection.host,
-            port=connection.port,
-            dbname=connection.database_name,
-            user=connection.username,
-            password=password,
-            sslmode=connection.ssl_mode,
-            connect_timeout=5,
-            autocommit=False,
-        ) as target_conn,
-        target_conn.transaction(),
-        target_conn.cursor() as cursor,
-    ):
-        cursor.execute("SET LOCAL TRANSACTION READ ONLY")
-        cursor.execute(
-            "SELECT set_config('statement_timeout', %s, true)",
-            (f"{settings.query_statement_timeout_ms}ms",),
-        )
-        cursor.execute(
-            "SELECT set_config('lock_timeout', %s, true)",
-            (f"{settings.query_lock_timeout_ms}ms",),
-        )
-        cursor.execute(
-            "SELECT set_config('idle_in_transaction_session_timeout', %s, true)",
-            ("10000ms",),
-        )
-        cursor.execute(f"EXPLAIN (SUMMARY, FORMAT JSON) {normalized_sql}")
-        row = cursor.fetchone()
-        if row is None or not row[0]:
-            raise PlanParseError("PostgreSQL EXPLAIN returned no output.")
-        raw_plan = row[0]
-        table_stats, index_metadata = _collect_catalog_metadata(cursor, tables or [])
-        return raw_plan, table_stats, index_metadata
+    with psycopg.connect(
+        host=connection.host,
+        port=connection.port,
+        dbname=connection.database_name,
+        user=connection.username,
+        password=password,
+        sslmode=connection.ssl_mode,
+        connect_timeout=5,
+        autocommit=False,
+    ) as target_conn:
+        if cancel_token is not None:
+            cancel_token.set_active_connection(target_conn)
+        try:
+            with target_conn.transaction(), target_conn.cursor() as cursor:
+                if cancel_token is not None and cancel_token.is_cancelled:
+                    raise QueryAnalysisCancelledError("Analysis cancelled prior to EXPLAIN.")
+                cursor.execute("SET LOCAL TRANSACTION READ ONLY")
+                cursor.execute(
+                    "SELECT set_config('statement_timeout', %s, true)",
+                    (f"{settings.query_statement_timeout_ms}ms",),
+                )
+                cursor.execute(
+                    "SELECT set_config('lock_timeout', %s, true)",
+                    (f"{settings.query_lock_timeout_ms}ms",),
+                )
+                cursor.execute(
+                    "SELECT set_config('idle_in_transaction_session_timeout', %s, true)",
+                    ("10000ms",),
+                )
+                cursor.execute(f"EXPLAIN (SUMMARY, FORMAT JSON) {normalized_sql}")
+                row = cursor.fetchone()
+                if row is None or not row[0]:
+                    raise PlanParseError("PostgreSQL EXPLAIN returned no output.")
+                raw_plan = row[0]
+                table_stats, index_metadata = _collect_catalog_metadata(cursor, tables or [])
+                return raw_plan, table_stats, index_metadata
+        finally:
+            if cancel_token is not None:
+                cancel_token.set_active_connection(None)
 
 
 def _mark_run_failed(
@@ -158,6 +203,8 @@ def _mark_run_failed(
             set_sync_workspace_context(session, ws_id)
         run = session.scalar(select(QueryRun).where(QueryRun.id == query_run_uuid))
         if run is None:
+            return
+        if run.status in {"completed", "timed_out", "failed"}:
             return
         ws_id = run.workspace_id
         run.status = status_value
@@ -285,6 +332,7 @@ def execute_query_analysis_sync(
     retry_callback: Callable[[Exception, int], NoReturn] | None = None,
     attempt_num: int = 1,
     max_attempts: int = 1,
+    cancel_token: FreeDemoCancellationToken | None = None,
 ) -> dict[str, Any]:
     """Execute EXPLAIN + R1-R10 pipeline synchronously (shared by Celery worker & free_demo)."""
     start = perf_counter()
@@ -294,6 +342,7 @@ def execute_query_analysis_sync(
         retry_callback=retry_callback,
         attempt_num=attempt_num,
         max_attempts=max_attempts,
+        cancel_token=cancel_token,
     )
     outcome = result.get("status")
     if outcome in {"completed", "failed", "timed_out"}:
@@ -314,9 +363,12 @@ def _run_analyze_query_task(
     retry_callback: Callable[[Exception, int], NoReturn] | None = None,
     attempt_num: int = 1,
     max_attempts: int = 1,
+    cancel_token: FreeDemoCancellationToken | None = None,
 ) -> dict[str, Any]:
     """Execute PostgreSQL EXPLAIN, parse plan tree, generate recommendations, and persist all."""
     settings = get_settings()
+    if cancel_token is not None and cancel_token.is_cancelled:
+        return {"status": "timed_out", "query_run_id": query_run_id}
     try:
         run_uuid = uuid.UUID(query_run_id)
     except ValueError:
@@ -378,7 +430,10 @@ def _run_analyze_query_task(
             validation.normalized_sql,
             settings,
             tables=tables,
+            cancel_token=cancel_token,
         )
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise QueryAnalysisCancelledError("Analysis cancelled after EXPLAIN.")
         parsed = parse_explain_json(raw_plan)
         fp_stats = _load_workspace_fingerprint_stats(
             resolved_workspace_id,
@@ -388,6 +443,8 @@ def _run_analyze_query_task(
             current_execution_time_ms=parsed.metrics.execution_time_ms,
             current_planning_time_ms=parsed.metrics.planning_time_ms,
         )
+        if cancel_token is not None and cancel_token.is_cancelled:
+            raise QueryAnalysisCancelledError("Analysis cancelled prior to recommendation engine.")
         rec_batch = RecommendationEngine().analyze(
             parsed,
             validation.metadata,
@@ -395,6 +452,10 @@ def _run_analyze_query_task(
             index_metadata=index_metadata,
             fingerprint_stats=fp_stats,
         )
+    except QueryAnalysisCancelledError:
+        msg = "Free-demo analysis cancelled after exceeding configured time limit."
+        _mark_run_failed(run_uuid, "timed_out", msg, workspace_id=resolved_workspace_id)
+        return {"status": "timed_out", "query_run_id": query_run_id}
     except psycopg.errors.QueryCanceled:
         msg = "Query planning exceeded configured statement or lock timeout."
         logger.warning(
@@ -449,11 +510,25 @@ def _run_analyze_query_task(
         rule_id: asdict(diag) for rule_id, diag in rec_batch.diagnostics.items()
     }
 
+    if cancel_token is not None and cancel_token.is_cancelled:
+        _mark_run_failed(
+            run_uuid,
+            "timed_out",
+            "Free-demo analysis cancelled prior to result persistence.",
+            workspace_id=resolved_workspace_id,
+        )
+        return {"status": "timed_out", "query_run_id": query_run_id}
+
     with get_sync_app_session() as session:
         set_sync_workspace_context(session, resolved_workspace_id)
         query_run = session.scalar(select(QueryRun).where(QueryRun.id == run_uuid))
         if query_run is None:
             return {"status": "missing", "query_run_id": query_run_id}
+        if (cancel_token is not None and cancel_token.is_cancelled) or query_run.status in {
+            "timed_out",
+            "failed",
+        }:
+            return {"status": query_run.status, "query_run_id": query_run_id}
 
         plan = session.scalar(select(QueryPlan).where(QueryPlan.query_run_id == run_uuid))
         if plan is None:

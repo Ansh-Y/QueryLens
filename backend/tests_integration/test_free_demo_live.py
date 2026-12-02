@@ -1,15 +1,20 @@
 """Live PostgreSQL E2E test for $0/month free_demo mode (no Celery worker, Redis disabled)."""
 
+import concurrent.futures
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import httpx
+import psycopg
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
+
+from app.workers.tasks import FreeDemoCancellationToken
 
 load_dotenv()
 
@@ -156,9 +161,69 @@ def test_free_demo_mode_end_to_end_without_celery_or_redis() -> None:
             history_resp = client.get(f"{api_url}/queries/history", headers=headers)
             assert history_resp.status_code == 200
             assert history_resp.json()["total_count"] >= 4
+
+            # Concurrent health probes succeed cleanly alongside /queries/analyze
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                analyze_fut = pool.submit(
+                    client.post,
+                    f"{api_url}/queries/analyze",
+                    headers=headers,
+                    json={
+                        "sql": (
+                            "SELECT c.id, COUNT(o.id) FROM customers c "
+                            "JOIN orders o ON o.customer_id = c.id GROUP BY c.id LIMIT 20"
+                        )
+                    },
+                )
+                health_futs = [pool.submit(client.get, f"{api_url}/health") for _ in range(4)]
+                for hf in health_futs:
+                    hr = hf.result(timeout=5.0)
+                    assert hr.status_code == 200
+                af = analyze_fut.result(timeout=15.0)
+                assert af.status_code == 202
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+
+
+def test_live_psycopg_cancellation_token_aborts_postgres_query_promptly() -> None:
+    token = FreeDemoCancellationToken()
+    entered = threading.Event()
+    errors: list[Exception] = []
+
+    def _run_slow_select() -> None:
+        try:
+            with psycopg.connect(
+                host=os.getenv("INTEGRATION_DEMO_DB_HOST", "localhost"),
+                port=int(os.getenv("INTEGRATION_DEMO_DB_PORT", "5433")),
+                dbname=os.getenv("DEMO_DB_NAME", "querylens_demo"),
+                user=os.getenv("DEMO_DB_READONLY_USER", "querylens_readonly"),
+                password=os.getenv("DEMO_DB_READONLY_PASSWORD", "demo_readonly_pass"),
+                connect_timeout=5,
+                autocommit=False,
+            ) as conn:
+                token.set_active_connection(conn)
+                try:
+                    with conn.transaction(), conn.cursor() as cur:
+                        entered.set()
+                        cur.execute("SELECT pg_sleep(5)")
+                finally:
+                    token.set_active_connection(None)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    t0 = time.perf_counter()
+    worker = threading.Thread(target=_run_slow_select, daemon=True)
+    worker.start()
+    assert entered.wait(timeout=3.0)
+    time.sleep(0.1)
+    token.cancel()
+    worker.join(timeout=3.0)
+    elapsed = time.perf_counter() - t0
+
+    assert not worker.is_alive()
+    assert elapsed < 2.0, f"PostgreSQL query cancellation took too long ({elapsed:.2f}s)"
+    assert any(isinstance(err, psycopg.errors.QueryCanceled) for err in errors), errors

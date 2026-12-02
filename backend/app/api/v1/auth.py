@@ -73,14 +73,13 @@ def _verify_cookie_csrf(
     content_type = (request.headers.get("Content-Type") or "").lower()
     if (
         has_cookie
-        and settings.cookie_samesite == "none"
         and settings.app_env.strip().lower() == "production"
         and not content_type.startswith("application/json")
         and not request.headers.get("X-Requested-With")
     ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Missing CSRF origin verification for cross-site cookie session.",
+            detail="Missing CSRF origin verification for cookie-authenticated session.",
         )
 
 

@@ -21,6 +21,7 @@ from app.middleware.security import (
 )
 from app.schemas.health import LivenessResponse
 from app.services.metrics_service import get_metrics_registry
+from app.services.query_service import shutdown_free_demo_executors
 
 
 @asynccontextmanager
@@ -30,6 +31,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     configure_logging(settings.log_level)
     validate_production_settings(settings)
     yield
+    shutdown_free_demo_executors()
     await async_app_engine.dispose()
     await async_demo_engine.dispose()
 

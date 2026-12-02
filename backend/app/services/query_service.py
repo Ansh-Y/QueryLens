@@ -2,12 +2,14 @@
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import math
 import uuid
-from dataclasses import asdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal, cast
 from weakref import WeakKeyDictionary
 
 from analyzer.algorithms import SlidingWindowLatencyDetector, TopKSlowQueries
@@ -54,22 +56,77 @@ from app.services.cache_service import (
 )
 from app.services.connection_service import ConnectionValidationError, resolve_approved_connection
 from app.workers.celery_app import celery_app
-from app.workers.tasks import _mark_run_failed, execute_query_analysis_sync
+from app.workers.tasks import (
+    FreeDemoCancellationToken,
+    _mark_run_failed,
+    execute_query_analysis_sync,
+)
 
 logger = logging.getLogger(__name__)
-_FREE_DEMO_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+
+
+@dataclass
+class _FreeDemoRuntime:
+    max_concurrent: int
+    semaphore: asyncio.Semaphore
+    executor: ThreadPoolExecutor
+
+
+_FREE_DEMO_RUNTIMES: WeakKeyDictionary[asyncio.AbstractEventLoop, _FreeDemoRuntime] = (
     WeakKeyDictionary()
 )
 
 
-def _get_free_demo_semaphore(max_concurrent: int) -> asyncio.Semaphore:
-    """Return a loop-scoped Semaphore bounding inline EXPLAIN concurrency in free_demo mode."""
+def _get_free_demo_runtime(max_concurrent: int) -> _FreeDemoRuntime:
+    """Return a loop-scoped Semaphore and bounded ThreadPoolExecutor for free_demo runs."""
     loop = asyncio.get_running_loop()
-    sem = _FREE_DEMO_SEMAPHORES.get(loop)
-    if sem is None:
-        sem = asyncio.Semaphore(max(1, max_concurrent))
-        _FREE_DEMO_SEMAPHORES[loop] = sem
-    return sem
+    limit = max(1, max_concurrent)
+    runtime = _FREE_DEMO_RUNTIMES.get(loop)
+    if runtime is None or runtime.max_concurrent != limit:
+        if runtime is not None:
+            runtime.executor.shutdown(wait=False)
+        runtime = _FreeDemoRuntime(
+            max_concurrent=limit,
+            semaphore=asyncio.Semaphore(limit),
+            executor=ThreadPoolExecutor(
+                max_workers=limit,
+                thread_name_prefix="ql-free-demo",
+            ),
+        )
+        _FREE_DEMO_RUNTIMES[loop] = runtime
+    return runtime
+
+
+def shutdown_free_demo_executors() -> None:
+    """Shut down all bounded free_demo thread pools during application shutdown."""
+    runtimes = list(_FREE_DEMO_RUNTIMES.values())
+    _FREE_DEMO_RUNTIMES.clear()
+    for runtime in runtimes:
+        runtime.executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _invoke_sync_analysis(
+    query_run_id: str,
+    workspace_id: str,
+    cancel_token: FreeDemoCancellationToken,
+) -> dict[str, Any]:
+    """Invoke execute_query_analysis_sync while remaining compatible with 2-arg test stubs."""
+    target: Any = execute_query_analysis_sync
+    side_effect = getattr(target, "side_effect", None)
+    check_fn = side_effect if callable(side_effect) else target
+    params = inspect.signature(check_fn).parameters
+    if "cancel_token" in params or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return cast(
+            dict[str, Any],
+            target(
+                query_run_id,
+                workspace_id,
+                cancel_token=cancel_token,
+            ),
+        )
+    return cast(dict[str, Any], target(query_run_id, workspace_id))
 
 
 def _to_metadata_schema(validation: SQLValidationResult) -> SQLMetadataSchema | None:
@@ -250,9 +307,9 @@ async def submit_query_analysis(
         await session.refresh(query_run)
     else:
         await session.commit()
-        sem = _get_free_demo_semaphore(settings.free_demo_max_concurrent_jobs)
+        runtime = _get_free_demo_runtime(settings.free_demo_max_concurrent_jobs)
         try:
-            await asyncio.wait_for(sem.acquire(), timeout=3.0)
+            await asyncio.wait_for(runtime.semaphore.acquire(), timeout=3.0)
         except TimeoutError as exc:
             await asyncio.to_thread(
                 _mark_run_failed,
@@ -265,17 +322,48 @@ async def submit_query_analysis(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Demo query analyzer is currently busy; please retry in a moment.",
             ) from exc
+        except asyncio.CancelledError:
+            await asyncio.to_thread(
+                _mark_run_failed,
+                query_run.id,
+                "failed",
+                "Free-demo analysis request cancelled before execution.",
+                workspace_id=connection.workspace_id,
+            )
+            raise
+
+        cancel_token = FreeDemoCancellationToken()
+        loop = asyncio.get_running_loop()
+        released = False
+
+        def _release_slot() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                runtime.semaphore.release()
+
+        try:
+            work_future = loop.run_in_executor(
+                runtime.executor,
+                _invoke_sync_analysis,
+                str(query_run.id),
+                str(connection.workspace_id),
+                cancel_token,
+            )
+        except Exception:
+            _release_slot()
+            raise
+
+        work_future.add_done_callback(lambda _fut: _release_slot())
 
         try:
             await asyncio.wait_for(
-                asyncio.to_thread(
-                    execute_query_analysis_sync,
-                    str(query_run.id),
-                    str(connection.workspace_id),
-                ),
+                asyncio.shield(work_future),
                 timeout=float(settings.free_demo_job_timeout_seconds),
             )
+            _release_slot()
         except TimeoutError:
+            cancel_token.cancel()
             await asyncio.to_thread(
                 _mark_run_failed,
                 query_run.id,
@@ -283,8 +371,16 @@ async def submit_query_analysis(
                 "Free-demo analysis exceeded configured time limit.",
                 workspace_id=connection.workspace_id,
             )
-        finally:
-            sem.release()
+        except asyncio.CancelledError:
+            cancel_token.cancel()
+            await asyncio.to_thread(
+                _mark_run_failed,
+                query_run.id,
+                "failed",
+                "Free-demo analysis client disconnected before completion.",
+                workspace_id=connection.workspace_id,
+            )
+            raise
 
         await session.refresh(query_run)
 
