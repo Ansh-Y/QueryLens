@@ -13,6 +13,7 @@ services:
     runtime: docker
     dockerfilePath: ./infrastructure/docker/backend.prod.Dockerfile
     dockerContext: .
+    region: singapore
     plan: free
     healthCheckPath: /health
     envVars:
