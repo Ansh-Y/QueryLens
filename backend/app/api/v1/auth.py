@@ -1,6 +1,8 @@
 """Authentication and current-user profile endpoints."""
 
-from fastapi import APIRouter, Body, Depends, Request, Response, status
+from urllib.parse import urlsplit
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.dependencies.auth import get_current_user
@@ -39,6 +41,47 @@ def _extract_refresh_token(
     if payload is not None and payload.refresh_token:
         return payload.refresh_token
     return None
+
+
+def _verify_cookie_csrf(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> None:
+    """Enforce Origin/Referer CSRF defense on cookie-authenticated auth endpoints."""
+    allowed = {o.rstrip("/") for o in settings.cors_origins_list}
+    origin = (request.headers.get("Origin") or "").strip().rstrip("/")
+    if origin:
+        if origin not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin cookie request rejected by CSRF origin check.",
+            )
+        return
+
+    referer = (request.headers.get("Referer") or "").strip()
+    if referer:
+        parsed_ref = urlsplit(referer)
+        ref_origin = f"{parsed_ref.scheme}://{parsed_ref.netloc}".rstrip("/")
+        if ref_origin not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cross-origin cookie request rejected by CSRF referer check.",
+            )
+        return
+
+    has_cookie = settings.refresh_cookie_name in request.cookies
+    content_type = (request.headers.get("Content-Type") or "").lower()
+    if (
+        has_cookie
+        and settings.cookie_samesite == "none"
+        and settings.app_env.strip().lower() == "production"
+        and not content_type.startswith("application/json")
+        and not request.headers.get("X-Requested-With")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing CSRF origin verification for cross-site cookie session.",
+        )
 
 
 @router.post(
@@ -93,7 +136,10 @@ async def auth_demo(
 @router.post(
     "/auth/refresh",
     response_model=AuthTokenResponse,
-    dependencies=[Depends(rate_limit_auth("auth_refresh", limit_multiplier=3))],
+    dependencies=[
+        Depends(_verify_cookie_csrf),
+        Depends(rate_limit_auth("auth_refresh", limit_multiplier=3)),
+    ],
     summary="Rotate Refresh Token",
 )
 async def auth_refresh(
@@ -116,7 +162,7 @@ async def auth_refresh(
 @router.post(
     "/auth/logout",
     response_model=LogoutResponse,
-    dependencies=[Depends(rate_limit_api("api"))],
+    dependencies=[Depends(_verify_cookie_csrf), Depends(rate_limit_api("api"))],
     summary="Logout and Revoke Session",
 )
 async def auth_logout(

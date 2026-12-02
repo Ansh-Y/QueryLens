@@ -1,5 +1,6 @@
 """Service layer orchestrating SQL validation, fingerprinting, jobs, plans, and recommendations."""
 
+import asyncio
 import hashlib
 import logging
 import math
@@ -7,6 +8,7 @@ import uuid
 from dataclasses import asdict
 from datetime import datetime
 from typing import Literal
+from weakref import WeakKeyDictionary
 
 from analyzer.algorithms import SlidingWindowLatencyDetector, TopKSlowQueries
 from analyzer.optimizer.scoring import get_severity_rank
@@ -52,8 +54,22 @@ from app.services.cache_service import (
 )
 from app.services.connection_service import ConnectionValidationError, resolve_approved_connection
 from app.workers.celery_app import celery_app
+from app.workers.tasks import _mark_run_failed, execute_query_analysis_sync
 
 logger = logging.getLogger(__name__)
+_FREE_DEMO_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
+
+
+def _get_free_demo_semaphore(max_concurrent: int) -> asyncio.Semaphore:
+    """Return a loop-scoped Semaphore bounding inline EXPLAIN concurrency in free_demo mode."""
+    loop = asyncio.get_running_loop()
+    sem = _FREE_DEMO_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(max(1, max_concurrent))
+        _FREE_DEMO_SEMAPHORES[loop] = sem
+    return sem
 
 
 def _to_metadata_schema(validation: SQLValidationResult) -> SQLMetadataSchema | None:
@@ -210,27 +226,67 @@ async def submit_query_analysis(
         idempotency_key=effective_key,
     )
 
-    try:
-        task_id = dispatch_analysis_job(query_run.id, connection.workspace_id)
-    except Exception as exc:
-        logger.exception(
-            "Failed to enqueue query analysis task for run %s (sql=%s)",
-            query_run.id,
-            redact_sql_literals(payload.sql[:120]),
-        )
-        query_run.status = "failed"
-        query_run.error_message = (
-            f"Failed to enqueue background analysis task: {type(exc).__name__}"
-        )
-        await session.commit()
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Analysis worker queue is temporarily unavailable.",
-        ) from exc
+    if settings.uses_celery:
+        try:
+            task_id = dispatch_analysis_job(query_run.id, connection.workspace_id)
+        except Exception as exc:
+            logger.exception(
+                "Failed to enqueue query analysis task for run %s (sql=%s)",
+                query_run.id,
+                redact_sql_literals(payload.sql[:120]),
+            )
+            query_run.status = "failed"
+            query_run.error_message = (
+                f"Failed to enqueue background analysis task: {type(exc).__name__}"
+            )
+            await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Analysis worker queue is temporarily unavailable.",
+            ) from exc
 
-    query_run.celery_task_id = task_id
-    await session.commit()
-    await session.refresh(query_run)
+        query_run.celery_task_id = task_id
+        await session.commit()
+        await session.refresh(query_run)
+    else:
+        await session.commit()
+        sem = _get_free_demo_semaphore(settings.free_demo_max_concurrent_jobs)
+        try:
+            await asyncio.wait_for(sem.acquire(), timeout=3.0)
+        except TimeoutError as exc:
+            await asyncio.to_thread(
+                _mark_run_failed,
+                query_run.id,
+                "failed",
+                "Free-demo inline execution queue is busy.",
+                workspace_id=connection.workspace_id,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Demo query analyzer is currently busy; please retry in a moment.",
+            ) from exc
+
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    execute_query_analysis_sync,
+                    str(query_run.id),
+                    str(connection.workspace_id),
+                ),
+                timeout=float(settings.free_demo_job_timeout_seconds),
+            )
+        except TimeoutError:
+            await asyncio.to_thread(
+                _mark_run_failed,
+                query_run.id,
+                "timed_out",
+                "Free-demo analysis exceeded configured time limit.",
+                workspace_id=connection.workspace_id,
+            )
+        finally:
+            sem.release()
+
+        await session.refresh(query_run)
 
     await get_cache_service().invalidate_keys(
         settings,

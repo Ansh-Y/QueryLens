@@ -57,6 +57,8 @@ export function HealthStatusPanel() {
                   <StatusBadge tone="neutral">...</StatusBadge>
                 ) : check?.status === "up" ? (
                   <StatusBadge tone="success">UP</StatusBadge>
+                ) : check?.status === "disabled" ? (
+                  <StatusBadge tone="neutral">DISABLED</StatusBadge>
                 ) : (
                   <StatusBadge tone="danger">DOWN</StatusBadge>
                 )}
@@ -65,7 +67,15 @@ export function HealthStatusPanel() {
               <div className="mt-2 font-mono text-xs text-[var(--ql-text)]">
                 {check ? `${check.latency_ms.toFixed(2)} ms` : "—"}
                 {check?.detail ? (
-                  <span className="ml-2 text-[11px] text-rose-400">({check.detail})</span>
+                  <span
+                    className={`ml-2 text-[11px] ${
+                      check.status === "disabled"
+                        ? "text-[var(--ql-text-muted)]"
+                        : "text-rose-400"
+                    }`}
+                  >
+                    ({check.detail})
+                  </span>
                 ) : null}
               </div>
             </div>

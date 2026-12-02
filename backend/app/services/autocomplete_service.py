@@ -38,7 +38,7 @@ async def _introspect_workspace_schema_objects(
     """Read safe public schema tables and columns from an allowlisted active demo DB."""
     if connection.host.lower() not in settings.allowed_target_hosts_set:
         return []
-    if connection.username != settings.demo_db_readonly_user:
+    if connection.username != settings.resolved_demo_connection.username:
         return []
 
     cipher = CredentialCipher(settings.credential_encryption_key)

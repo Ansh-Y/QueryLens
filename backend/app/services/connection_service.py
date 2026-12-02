@@ -27,23 +27,53 @@ class ConnectionValidationError(Exception):
         self.status_code = status_code
 
 
+def build_demo_connection_model(
+    workspace_id: uuid.UUID,
+    settings: Settings,
+) -> DBConnection | None:
+    """Build an unsaved encrypted DBConnection entity from `settings`, or None if unconfigured."""
+    spec = settings.resolved_demo_connection
+    key = (settings.credential_encryption_key or "").strip()
+    if not spec.password or not key or "replace-with" in key.lower():
+        return None
+    encrypted_pw = CredentialCipher(key).encrypt(spec.password)
+    return DBConnection(
+        workspace_id=workspace_id,
+        name="Controlled Demo DB (querylens_demo)",
+        engine="postgresql",
+        host=spec.host,
+        port=spec.port,
+        database_name=spec.database_name,
+        username=spec.username,
+        encrypted_password=encrypted_pw,
+        ssl_mode=spec.ssl_mode,
+        is_demo=True,
+        allow_explain_analyze=False,
+        is_active=True,
+    )
+
+
 async def ensure_demo_connection(
     session: AsyncSession,
     settings: Settings,
     *,
     workspace_id: uuid.UUID,
+    commit: bool = True,
 ) -> DBConnection:
     """Ensure `workspace_id` has its own controlled demo PostgreSQL connection."""
+    spec = settings.resolved_demo_connection
     cipher = CredentialCipher(settings.credential_encryption_key)
-    encrypted_pw = cipher.encrypt(settings.demo_db_readonly_password)
+    encrypted_pw = cipher.encrypt(spec.password)
     return await ensure_workspace_demo_connection(
         session,
         workspace_id=workspace_id,
-        host=settings.demo_db_host,
-        port=settings.demo_db_port,
-        database_name=settings.demo_db_name,
-        username=settings.demo_db_readonly_user,
+        host=spec.host,
+        port=spec.port,
+        database_name=spec.database_name,
+        username=spec.username,
         encrypted_password=encrypted_pw,
+        ssl_mode=spec.ssl_mode,
+        commit=commit,
     )
 
 
@@ -121,7 +151,7 @@ async def test_workspace_connection_health(
         connection_id,
         workspace_id=workspace_id,
     )
-    if conn.username != settings.demo_db_readonly_user:
+    if conn.username != settings.resolved_demo_connection.username:
         raise ConnectionValidationError(
             "Target database connections must use the dedicated read-only PostgreSQL role.",
             403,

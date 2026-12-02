@@ -102,25 +102,26 @@ async def create_user_workspace(
     await session.flush()
 
     await set_async_workspace_context(session, workspace.id)
+    demo_spec = settings.resolved_demo_connection
     if (
-        settings.demo_db_readonly_password
+        demo_spec.password
         and settings.credential_encryption_key
         and "replace-with" not in settings.credential_encryption_key.lower()
     ):
         try:
             encrypted_pw = CredentialCipher(settings.credential_encryption_key).encrypt(
-                settings.demo_db_readonly_password
+                demo_spec.password
             )
             demo_conn = DBConnection(
                 workspace_id=workspace.id,
                 name="Controlled Demo DB (querylens_demo)",
                 engine="postgresql",
-                host=settings.demo_db_host,
-                port=settings.demo_db_port,
-                database_name=settings.demo_db_name,
-                username=settings.demo_db_readonly_user,
+                host=demo_spec.host,
+                port=demo_spec.port,
+                database_name=demo_spec.database_name,
+                username=demo_spec.username,
                 encrypted_password=encrypted_pw,
-                ssl_mode="prefer",
+                ssl_mode=demo_spec.ssl_mode,
                 is_demo=True,
                 allow_explain_analyze=False,
                 is_active=True,

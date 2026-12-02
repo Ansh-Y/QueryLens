@@ -9,11 +9,11 @@ from threading import Lock
 from typing import Any
 
 from redis import Redis as SyncRedis
-from redis.asyncio import Redis as AsyncRedis
 from redis.exceptions import RedisError
 
 from app.core.config import Settings
 from app.core.database import async_app_engine, async_demo_engine
+from app.core.redis_client import get_pooled_async_redis
 from app.services.cache_service import get_cache_service
 
 logger = logging.getLogger(__name__)
@@ -79,14 +79,18 @@ class MetricsRegistry:
         *,
         status: str,
         duration_ms: float,
+        uses_redis: bool = True,
     ) -> None:
-        """Increment aggregate Celery task counters locally and in Redis (fail-soft)."""
+        """Increment aggregate task counters locally and in Redis (fail-soft)."""
         clean_status = status if status in {"completed", "failed", "timed_out"} else "failed"
         int_duration = max(0, int(round(duration_ms)))
 
         with self._lock:
             self._fallback_worker[clean_status] = self._fallback_worker.get(clean_status, 0) + 1
             self._fallback_worker["total_duration_ms"] += int_duration
+
+        if not uses_redis or not redis_url.strip():
+            return
 
         client: SyncRedis | None = None
         try:
@@ -108,22 +112,13 @@ class MetricsRegistry:
                     client.close()
 
     async def _read_worker_metrics(self, settings: Settings) -> dict[str, int | float]:
-        client: AsyncRedis | None = None
         raw: dict[Any, Any] = {}
-        try:
-            client = AsyncRedis.from_url(
-                settings.redis_url,
-                decode_responses=True,
-                socket_connect_timeout=0.5,
-                socket_timeout=0.5,
-            )
-            raw = await client.hgetall(_WORKER_METRICS_KEY)
-        except (RedisError, OSError):
-            raw = {}
-        finally:
-            if client is not None:
-                with contextlib.suppress(Exception):
-                    await client.aclose()
+        if settings.uses_redis:
+            try:
+                client = get_pooled_async_redis(settings)
+                raw = await client.hgetall(_WORKER_METRICS_KEY)
+            except (RedisError, OSError):
+                raw = {}
 
         with self._lock:
             fallback = dict(self._fallback_worker)

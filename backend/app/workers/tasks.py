@@ -2,10 +2,11 @@
 
 import logging
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 from time import perf_counter
-from typing import Any
+from typing import Any, NoReturn
 
 import psycopg
 from analyzer.execution_plan.plan_parser import PlanParseError, parse_explain_json
@@ -100,7 +101,7 @@ def _execute_demo_explain_json(
         raise ValueError("Connection is inactive or not an approved demo database.")
     if connection.host.lower() not in settings.allowed_target_hosts_set:
         raise PermissionError(f"Host '{connection.host}' is not in ALLOWED_TARGET_HOSTS.")
-    if connection.username != settings.demo_db_readonly_user:
+    if connection.username != settings.resolved_demo_connection.username:
         raise PermissionError(
             f"Target role '{connection.username}' must match configured read-only role."
         )
@@ -163,10 +164,12 @@ def _mark_run_failed(
         run.error_message = message
         run.completed_at = datetime.now(UTC)
     if ws_id is not None:
+        settings = get_settings()
         get_cache_service().invalidate_query_run_sync(
-            get_settings().redis_url,
+            settings.redis_url,
             workspace_id=ws_id,
             query_run_id=query_run_uuid,
+            uses_redis=settings.uses_redis,
         )
 
 
@@ -265,23 +268,52 @@ def analyze_query_task(
     query_run_id: str,
     workspace_id: str | None = None,
 ) -> dict[str, Any]:
-    """Execute EXPLAIN analysis task and record non-sensitive worker outcome metrics."""
+    """Execute EXPLAIN analysis task via Celery and record non-sensitive outcome metrics."""
+    return execute_query_analysis_sync(
+        query_run_id,
+        workspace_id,
+        retry_callback=lambda exc, countdown: self.retry(exc=exc, countdown=countdown),
+        attempt_num=self.request.retries + 1,
+        max_attempts=self.max_retries + 1,
+    )
+
+
+def execute_query_analysis_sync(
+    query_run_id: str,
+    workspace_id: str | None = None,
+    *,
+    retry_callback: Callable[[Exception, int], NoReturn] | None = None,
+    attempt_num: int = 1,
+    max_attempts: int = 1,
+) -> dict[str, Any]:
+    """Execute EXPLAIN + R1-R10 pipeline synchronously (shared by Celery worker & free_demo)."""
     start = perf_counter()
-    result = _run_analyze_query_task(self, query_run_id, workspace_id)
+    result = _run_analyze_query_task(
+        query_run_id,
+        workspace_id,
+        retry_callback=retry_callback,
+        attempt_num=attempt_num,
+        max_attempts=max_attempts,
+    )
     outcome = result.get("status")
     if outcome in {"completed", "failed", "timed_out"}:
+        settings = get_settings()
         get_metrics_registry().record_worker_task_sync(
-            get_settings().redis_url,
+            settings.redis_url,
             status=str(outcome),
             duration_ms=(perf_counter() - start) * 1000.0,
+            uses_redis=settings.uses_redis,
         )
     return result
 
 
 def _run_analyze_query_task(
-    self: Task,
     query_run_id: str,
     workspace_id: str | None = None,
+    *,
+    retry_callback: Callable[[Exception, int], NoReturn] | None = None,
+    attempt_num: int = 1,
+    max_attempts: int = 1,
 ) -> dict[str, Any]:
     """Execute PostgreSQL EXPLAIN, parse plan tree, generate recommendations, and persist all."""
     settings = get_settings()
@@ -376,13 +408,13 @@ def _run_analyze_query_task(
         logger.warning(
             "Transient connection error for QueryRun %s (attempt %s/%s): %s",
             query_run_id,
-            self.request.retries + 1,
-            self.max_retries + 1,
+            attempt_num,
+            max_attempts,
             type(exc).__name__,
         )
-        if self.request.retries < self.max_retries:
-            countdown = 2 ** (self.request.retries + 1)
-            raise self.retry(exc=exc, countdown=countdown) from exc
+        if retry_callback is not None and attempt_num < max_attempts:
+            countdown = 2**attempt_num
+            retry_callback(exc, countdown)
         msg = f"Target database connection error: {exc}"
         _mark_run_failed(run_uuid, "failed", msg, workspace_id=resolved_workspace_id)
         return {"status": "failed", "query_run_id": query_run_id, "error": msg}
@@ -479,6 +511,7 @@ def _run_analyze_query_task(
         settings.redis_url,
         workspace_id=resolved_workspace_id,
         query_run_id=run_uuid,
+        uses_redis=settings.uses_redis,
     )
 
     return {

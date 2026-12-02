@@ -91,7 +91,7 @@ async def test_health_service_reports_ready_and_degraded_branches() -> None:
     with (
         patch("app.services.health_service.async_app_engine", fake_engine),
         patch("app.services.health_service.async_demo_engine", fake_engine),
-        patch("app.services.health_service.get_async_redis", return_value=fake_redis_ok),
+        patch("app.services.health_service.get_pooled_async_redis", return_value=fake_redis_ok),
     ):
         ok = await check_readiness(settings)
     assert ok.status == "ready"
@@ -107,7 +107,7 @@ async def test_health_service_reports_ready_and_degraded_branches() -> None:
     with (
         patch("app.services.health_service.async_app_engine", broken_engine),
         patch("app.services.health_service.async_demo_engine", fake_engine),
-        patch("app.services.health_service.get_async_redis", return_value=broken_redis),
+        patch("app.services.health_service.get_pooled_async_redis", return_value=broken_redis),
     ):
         degraded = await check_readiness(settings)
     assert degraded.status == "degraded"

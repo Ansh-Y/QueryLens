@@ -161,6 +161,10 @@ def validate_production_settings(settings: Settings) -> None:
         raise AuthConfigurationError(
             "Production requires explicit HTTPS CORS_ORIGINS without wildcards or localhost."
         )
+    if not settings.allowed_target_hosts_set:
+        raise AuthConfigurationError(
+            "Production requires explicit ALLOWED_TARGET_HOSTS for target DB allowlisting."
+        )
 
 
 def _validate_jwt_settings(settings: Settings) -> tuple[str, str]:

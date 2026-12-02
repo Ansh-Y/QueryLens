@@ -205,7 +205,7 @@ def _assert_safe_benchmark_target(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Target host '{connection.host}' is not in ALLOWED_TARGET_HOSTS.",
         )
-    if connection.username != settings.demo_db_readonly_user:
+    if connection.username != settings.resolved_demo_connection.username:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Benchmarking requires configured read-only database credentials.",

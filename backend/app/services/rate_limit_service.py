@@ -1,17 +1,20 @@
 """Atomic Redis Lua sliding-window rate limiter with configurable failure policy."""
 
-import contextlib
 import logging
+import math
 import time
 import uuid
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from threading import Lock
 
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.config import Settings
+from app.core.redis_client import get_pooled_async_redis
 
 logger = logging.getLogger(__name__)
 
@@ -59,21 +62,60 @@ class RateLimitDecision:
 
 
 class RateLimitService:
-    """Distributed Redis sliding-window rate limiter supporting fail-open/fail-closed policies."""
+    """Distributed Redis sliding-window rate limiter with single-node memory fallback."""
+
+    def __init__(self) -> None:
+        self._mem_lock = Lock()
+        self._mem_windows: dict[str, deque[int]] = defaultdict(deque)
+
+    def reset_in_memory(self) -> None:
+        """Clear local fallback rate-limit buckets (used in tests)."""
+        with self._mem_lock:
+            self._mem_windows.clear()
+
+    def _check_in_memory(
+        self,
+        *,
+        redis_key: str,
+        limit: int,
+        window_seconds: int,
+        degraded: bool = False,
+    ) -> RateLimitDecision:
+        now_ms = int(time.time() * 1000)
+        window_ms = max(1000, int(window_seconds * 1000))
+        cutoff = now_ms - window_ms
+        with self._mem_lock:
+            # Cap cardinality to prevent unbounded memory growth under DDoS in single-node mode
+            if len(self._mem_windows) > 5000 and redis_key not in self._mem_windows:
+                self._mem_windows.clear()
+            bucket = self._mem_windows[redis_key]
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if len(bucket) >= limit:
+                retry_ms = max(1000, bucket[0] + window_ms - now_ms)
+                reset_sec = max(1, math.ceil(retry_ms / 1000))
+                return RateLimitDecision(
+                    allowed=False,
+                    limit=limit,
+                    remaining=0,
+                    reset_seconds=reset_sec,
+                    retry_after_seconds=reset_sec,
+                    degraded=degraded,
+                )
+            bucket.append(now_ms)
+            remaining = max(0, limit - len(bucket))
+            return RateLimitDecision(
+                allowed=True,
+                limit=limit,
+                remaining=remaining,
+                reset_seconds=max(1, math.ceil(window_ms / 1000)),
+                retry_after_seconds=0,
+                degraded=degraded,
+            )
 
     @asynccontextmanager
     async def _redis_client(self, settings: Settings) -> AsyncIterator[Redis]:
-        client = Redis.from_url(
-            settings.redis_url,
-            decode_responses=True,
-            socket_connect_timeout=0.5,
-            socket_timeout=0.5,
-        )
-        try:
-            yield client
-        finally:
-            with contextlib.suppress(Exception):
-                await client.aclose()
+        yield get_pooled_async_redis(settings)
 
     async def check_limit(
         self,
@@ -85,7 +127,7 @@ class RateLimitService:
         window_seconds: int,
         fail_closed: bool = False,
     ) -> RateLimitDecision:
-        """Evaluate and consume one request slot atomically inside Redis."""
+        """Evaluate and consume one request slot atomically inside Redis (or local fallback)."""
         if not settings.rate_limit_enabled:
             return RateLimitDecision(
                 allowed=True,
@@ -96,6 +138,22 @@ class RateLimitService:
             )
 
         redis_key = f"ql:v1:rl:{bucket}:{subject_key}"
+        if not settings.uses_redis:
+            if settings.rate_limit_in_memory_fallback:
+                return self._check_in_memory(
+                    redis_key=redis_key,
+                    limit=limit,
+                    window_seconds=window_seconds,
+                    degraded=False,
+                )
+            return RateLimitDecision(
+                allowed=True,
+                limit=limit,
+                remaining=limit,
+                reset_seconds=window_seconds,
+                retry_after_seconds=0,
+            )
+
         now_ms = int(time.time() * 1000)
         window_ms = max(1000, int(window_seconds * 1000))
         member = f"{now_ms}:{uuid.uuid4().hex[:12]}"

@@ -54,16 +54,28 @@ async def api_cache_metrics() -> dict[str, Any]:
 
 @router.get("/health/worker", summary="Celery Worker Health")
 async def api_worker_health(settings: Settings = Depends(get_settings)) -> JSONResponse:
-    """Ping connected Celery workers safely without blocking the async event loop."""
+    """Report Celery worker status or explicit disabled state in free-demo mode."""
+    snap = await get_metrics_registry().snapshot(settings)
+    if not settings.uses_celery:
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content={
+                "status": "disabled",
+                "mode": settings.query_execution_mode,
+                "workers": [],
+                "metrics": snap["celery_worker"],
+            },
+        )
+
     try:
         replies = await asyncio.to_thread(celery_app.control.ping, timeout=1.0)
     except Exception:
         replies = []
 
-    snap = await get_metrics_registry().snapshot(settings)
     is_up = bool(replies)
     payload = {
         "status": "up" if is_up else "down",
+        "mode": settings.query_execution_mode,
         "workers": [list(item.keys())[0] for item in replies if isinstance(item, dict) and item],
         "metrics": snap["celery_worker"],
     }

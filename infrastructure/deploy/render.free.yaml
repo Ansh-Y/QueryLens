@@ -1,0 +1,108 @@
+# $0/month Render Free-Tier Blueprint for QueryLens (Static Site + Free Web Service)
+# External Free Services Required (configure via `sync: false` in Render Dashboard):
+#   - Neon Free Project #1 -> APP_DATABASE_URL (owner, migrations) & APP_RUNTIME_DATABASE_URL (querylens_runtime)
+#   - Neon Free Project #2 -> DEMO_DATABASE_URL (querylens_readonly synthetic target dataset)
+#   - Upstash Free Redis (Optional, rediss://...) -> REDIS_URL (Cache + Rate Limit ONLY; Celery disabled)
+#
+# COST SAFETY: Zero paid databases, zero persistent disks, and zero Render Background Workers.
+
+services:
+  - type: web
+    name: querylens-api
+    runtime: docker
+    dockerfilePath: ./infrastructure/docker/backend.prod.Dockerfile
+    dockerContext: .
+    plan: free
+    healthCheckPath: /health
+    preDeployCommand: alembic -c /app/backend/alembic.ini upgrade head
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: EXPOSE_API_DOCS
+        value: "false"
+      - key: UVICORN_WORKERS
+        value: "1"
+      - key: QUERY_EXECUTION_MODE
+        value: free_demo
+      - key: CELERY_ENABLED
+        value: "false"
+      - key: FREE_DEMO_MAX_CONCURRENT_JOBS
+        value: "2"
+      - key: FREE_DEMO_JOB_TIMEOUT_SECONDS
+        value: "15"
+      - key: DB_POOL_SIZE
+        value: "3"
+      - key: DB_MAX_OVERFLOW
+        value: "5"
+      - key: DB_POOL_RECYCLE
+        value: "300"
+      - key: DB_POOL_TIMEOUT
+        value: "30"
+      - key: REDIS_ENABLED
+        value: "true"
+      - key: REDIS_URL
+        sync: false
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: RATE_LIMIT_IN_MEMORY_FALLBACK
+        value: "true"
+      - key: RATE_LIMIT_FAIL_OPEN
+        value: "true"
+      - key: RATE_LIMIT_AUTH_FAIL_CLOSED
+        value: "false"
+      - key: TRUSTED_PROXY_IPS
+        sync: false
+      - key: APP_DATABASE_URL
+        sync: false
+      - key: APP_RUNTIME_DATABASE_URL
+        sync: false
+      - key: DEMO_DATABASE_URL
+        sync: false
+      - key: ALLOWED_TARGET_HOSTS
+        sync: false
+      - key: CREDENTIAL_ENCRYPTION_KEY
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: ACCESS_TOKEN_EXPIRE_MINUTES
+        value: "15"
+      - key: REFRESH_TOKEN_EXPIRE_DAYS
+        value: "7"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_SAMESITE
+        value: none
+      - key: CORS_ORIGINS
+        sync: false
+      - key: METRICS_BEARER_TOKEN
+        sync: false
+
+  - type: web
+    name: querylens-web
+    runtime: static
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        sync: false
+    headers:
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: X-Frame-Options
+        value: DENY
+      - path: /*
+        name: Referrer-Policy
+        value: strict-origin-when-cross-origin
+      - path: /*
+        name: Permissions-Policy
+        value: geolocation=(), camera=(), microphone=()
+      - path: /assets/*
+        name: Cache-Control
+        value: public, max-age=31536000, immutable
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html

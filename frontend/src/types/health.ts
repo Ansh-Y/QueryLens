@@ -1,4 +1,4 @@
-export type DependencyState = "up" | "down";
+export type DependencyState = "up" | "down" | "disabled";
 
 export interface DependencyCheck {
   status: DependencyState;

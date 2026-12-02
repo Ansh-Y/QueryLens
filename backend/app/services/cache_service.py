@@ -1,6 +1,5 @@
 """Two-tier workspace-isolated cache service (in-memory O(1) LRUCache + Redis L2)."""
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -17,6 +16,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.config import Settings
+from app.core.redis_client import get_pooled_async_redis
 
 logger = logging.getLogger(__name__)
 
@@ -83,17 +83,7 @@ class CacheService:
 
     @asynccontextmanager
     async def _redis_client(self, settings: Settings) -> AsyncIterator[Redis]:
-        client = Redis.from_url(
-            settings.redis_url,
-            decode_responses=True,
-            socket_connect_timeout=0.5,
-            socket_timeout=0.5,
-        )
-        try:
-            yield client
-        finally:
-            with contextlib.suppress(Exception):
-                await client.aclose()
+        yield get_pooled_async_redis(settings)
 
     def _l1_get(self, full_key: str) -> dict[str, Any] | None:
         now = time.monotonic()
@@ -122,6 +112,8 @@ class CacheService:
         namespace: str,
     ) -> str:
         """Fetch monotonic workspace namespace version from Redis for O(1) list invalidation."""
+        if not settings.uses_redis:
+            return "local"
         gen_key = make_cache_key(workspace_id, "gen", namespace)
         try:
             async with self._redis_client(settings) as client:
@@ -146,6 +138,8 @@ class CacheService:
         l1_val = self._l1_get(full_key)
         if l1_val is not None:
             return l1_val
+        if not settings.uses_redis:
+            return None
 
         try:
             async with self._redis_client(settings) as client:
@@ -192,6 +186,8 @@ class CacheService:
             self._metrics["sets"] += 1
 
         serialized = json.dumps(payload, default=str)
+        if not settings.uses_redis:
+            return
         try:
             async with self._redis_client(settings) as client:
                 await client.setex(full_key, max(1, ttl_seconds), serialized)
@@ -227,6 +223,8 @@ class CacheService:
                             self._l1.delete(candidate)
             self._metrics["invalidations"] += len(full_keys) + len(bump_namespaces or [])
 
+        if not settings.uses_redis:
+            return
         try:
             async with self._redis_client(settings) as client:
                 if full_keys:
@@ -245,6 +243,7 @@ class CacheService:
         *,
         workspace_id: uuid.UUID,
         query_run_id: uuid.UUID,
+        uses_redis: bool = True,
     ) -> None:
         """Synchronous cache invalidation invoked by Celery workers upon task completion/failure."""
         targets = [
@@ -254,7 +253,16 @@ class CacheService:
         with self._lock:
             for fk in targets:
                 self._l1.delete(fk)
+            ws_prefix = f"ql:v1:ws:{workspace_id}:"
+            for candidate in self._l1.keys_mru_to_lru():
+                if candidate.startswith(f"{ws_prefix}history:") or candidate.startswith(
+                    f"{ws_prefix}benchmarks:"
+                ):
+                    self._l1.delete(candidate)
             self._metrics["invalidations"] += len(targets) + 2
+
+        if not uses_redis or not redis_url.strip():
+            return
 
         try:
             with SyncRedis.from_url(

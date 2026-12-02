@@ -1,11 +1,24 @@
 """Application configuration loaded from environment variables."""
 
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal
-from urllib.parse import quote_plus
+from urllib.parse import parse_qs, quote_plus, unquote, urlsplit
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+@dataclass(frozen=True, slots=True)
+class DemoConnectionSpec:
+    """Resolved target demo DB connection attributes derived from URL or discrete fields."""
+
+    host: str
+    port: int
+    database_name: str
+    username: str
+    password: str
+    ssl_mode: str
 
 
 def _normalize_sqlalchemy_psycopg_url(raw_url: str) -> str:
@@ -26,6 +39,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         case_sensitive=False,
+        populate_by_name=True,
     )
 
     app_env: str = Field(default="development")
@@ -63,10 +77,16 @@ class Settings(BaseSettings):
     demo_db_readonly_password: str = Field(default="")
     demo_database_url_override: str | None = Field(default=None, alias="DEMO_DATABASE_URL")
 
-    # Redis & Celery
+    # Redis, Celery & Execution Mode
+    redis_enabled: bool = Field(default=True)
     redis_url: str = Field(default="redis://localhost:6379/0")
+    celery_enabled: bool = Field(default=True)
     celery_broker_url: str = Field(default="redis://localhost:6379/0")
     celery_result_backend: str = Field(default="redis://localhost:6379/1")
+    query_execution_mode: Literal["celery", "free_demo"] = Field(default="celery")
+    free_demo_max_concurrent_jobs: int = Field(default=2, ge=1, le=8)
+    free_demo_job_timeout_seconds: int = Field(default=15, ge=5, le=45)
+    rate_limit_in_memory_fallback: bool = Field(default=True)
 
     # Security & encryption
     credential_encryption_key: str = Field(default="")
@@ -135,15 +155,55 @@ class Settings(BaseSettings):
         return bool(self.app_runtime_database_url_override or self.app_runtime_db_password)
 
     @property
+    def uses_celery(self) -> bool:
+        """Return True when background Celery execution is enabled."""
+        return self.query_execution_mode == "celery" and self.celery_enabled
+
+    @property
+    def uses_redis(self) -> bool:
+        """Return True when Redis caching/rate limiting is enabled with a non-empty URL."""
+        return self.redis_enabled and bool(self.redis_url.strip())
+
+    @property
+    def resolved_demo_connection(self) -> DemoConnectionSpec:
+        """Resolve demo DB host/port/db/user/password/sslmode from override URL or split fields."""
+        if self.demo_database_url_override:
+            normalized = _normalize_sqlalchemy_psycopg_url(self.demo_database_url_override)
+            raw_uri = normalized.replace("postgresql+psycopg://", "postgresql://")
+            parsed = urlsplit(raw_uri)
+            qs = parse_qs(parsed.query)
+            ssl_mode = (
+                (qs.get("sslmode", [None])[0])
+                or (self.demo_db_sslmode.strip() if self.demo_db_sslmode else None)
+                or "prefer"
+            )
+            return DemoConnectionSpec(
+                host=parsed.hostname or self.demo_db_host,
+                port=int(parsed.port or 5432),
+                database_name=(parsed.path.lstrip("/") or self.demo_db_name),
+                username=unquote(parsed.username or self.demo_db_readonly_user),
+                password=unquote(parsed.password or self.demo_db_readonly_password),
+                ssl_mode=str(ssl_mode),
+            )
+        return DemoConnectionSpec(
+            host=self.demo_db_host,
+            port=self.demo_db_port,
+            database_name=self.demo_db_name,
+            username=self.demo_db_readonly_user,
+            password=self.demo_db_readonly_password,
+            ssl_mode=(self.demo_db_sslmode.strip() if self.demo_db_sslmode else None) or "prefer",
+        )
+
+    @property
     def demo_database_url(self) -> str:
         """SQLAlchemy psycopg3 URL for the Controlled Demo Target database (read-only role)."""
         if self.demo_database_url_override:
             return _normalize_sqlalchemy_psycopg_url(self.demo_database_url_override)
-        user = quote_plus(self.demo_db_readonly_user)
-        password = quote_plus(self.demo_db_readonly_password)
+        spec = self.resolved_demo_connection
+        user = quote_plus(spec.username)
+        password = quote_plus(spec.password)
         return (
-            f"postgresql+psycopg://{user}:{password}"
-            f"@{self.demo_db_host}:{self.demo_db_port}/{self.demo_db_name}"
+            f"postgresql+psycopg://{user}:{password}@{spec.host}:{spec.port}/{spec.database_name}"
         )
 
     @property

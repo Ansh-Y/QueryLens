@@ -73,7 +73,8 @@ async def _ensure_demo_connection(
     if existing is not None:
         return existing
 
-    if not settings.demo_db_readonly_password or not settings.credential_encryption_key:
+    demo_spec = settings.resolved_demo_connection
+    if not demo_spec.password or not settings.credential_encryption_key:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Controlled demo database credentials are not configured.",
@@ -81,7 +82,7 @@ async def _ensure_demo_connection(
 
     try:
         encrypted_pw = CredentialCipher(settings.credential_encryption_key).encrypt(
-            settings.demo_db_readonly_password
+            demo_spec.password
         )
     except CredentialEncryptionError as exc:
         raise HTTPException(
@@ -93,12 +94,12 @@ async def _ensure_demo_connection(
         workspace_id=workspace_id,
         name="Controlled Demo DB (querylens_demo)",
         engine="postgresql",
-        host=settings.demo_db_host,
-        port=settings.demo_db_port,
-        database_name=settings.demo_db_name,
-        username=settings.demo_db_readonly_user,
+        host=demo_spec.host,
+        port=demo_spec.port,
+        database_name=demo_spec.database_name,
+        username=demo_spec.username,
         encrypted_password=encrypted_pw,
-        ssl_mode="prefer",
+        ssl_mode=demo_spec.ssl_mode,
         is_demo=True,
         allow_explain_analyze=False,
         is_active=True,

@@ -64,6 +64,7 @@ def create_app() -> FastAPI:
             "X-Workspace-Id",
             "Idempotency-Key",
             "X-Request-ID",
+            "X-Requested-With",
         ],
         expose_headers=[
             "X-Request-ID",

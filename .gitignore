@@ -33,9 +33,11 @@ test-results/
 .env
 .env.local
 .env.production
+.env.free-demo
 .env.*.local
 !.env.example
 !.env.production.example
+!.env.free-demo.example
 *.pem
 *.key
 

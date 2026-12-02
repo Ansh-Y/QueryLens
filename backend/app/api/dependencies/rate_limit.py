@@ -1,5 +1,6 @@
 """FastAPI dependencies and client-identity helpers for endpoint rate limiting."""
 
+import ipaddress
 import logging
 from collections.abc import Awaitable, Callable
 
@@ -17,15 +18,37 @@ from app.services.rate_limit_service import RateLimitDecision, get_rate_limit_se
 logger = logging.getLogger(__name__)
 
 
+def _is_trusted_proxy(ip_str: str, trusted_entries: set[str]) -> bool:
+    if not trusted_entries:
+        return False
+    if ip_str in trusted_entries:
+        return True
+    try:
+        peer_addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    for entry in trusted_entries:
+        try:
+            if peer_addr in ipaddress.ip_network(entry, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def extract_client_ip(request: Request, settings: Settings) -> str:
-    """Extract peer IP while ignoring spoofed X-Forwarded-For unless peer is trusted proxy."""
+    """Resolve client IP from rightmost untrusted X-Forwarded-For hop behind proxies."""
     peer_ip = request.client.host if request.client and request.client.host else "unknown"
-    if peer_ip in settings.trusted_proxy_ips_set:
+    trusted = settings.trusted_proxy_ips_set
+    if _is_trusted_proxy(peer_ip, trusted):
         xff = request.headers.get("X-Forwarded-For", "")
-        if xff.strip():
-            first_hop = xff.split(",", 1)[0].strip()
-            if first_hop:
-                return first_hop
+        hops = [hop.strip() for hop in xff.split(",") if hop.strip()]
+        # Walk right-to-left so client-injected leading spoof headers are skipped safely
+        for hop in reversed(hops):
+            if not _is_trusted_proxy(hop, trusted):
+                return hop
+        if hops:
+            return hops[0]
     return peer_ip
 
 

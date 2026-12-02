@@ -17,7 +17,7 @@ class LivenessResponse(BaseModel):
 class DependencyCheck(BaseModel):
     """Status and round-trip latency of a single downstream dependency."""
 
-    status: Literal["up", "down"]
+    status: Literal["up", "down", "disabled"]
     latency_ms: float = Field(ge=0.0)
     detail: str | None = None
 

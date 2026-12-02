@@ -121,6 +121,8 @@ async def ensure_workspace_demo_connection(
     database_name: str,
     username: str,
     encrypted_password: str,
+    ssl_mode: str = "prefer",
+    commit: bool = True,
 ) -> DBConnection:
     """Idempotently provision an isolated controlled demo connection for `workspace_id`."""
     existing_res = await session.scalars(
@@ -147,10 +149,16 @@ async def ensure_workspace_demo_connection(
         if existing.username != username:
             existing.username = username
             changed = True
+        if existing.ssl_mode != ssl_mode:
+            existing.ssl_mode = ssl_mode
+            changed = True
         if changed:
             existing.encrypted_password = encrypted_password
-            await session.commit()
-            await session.refresh(existing)
+            if commit:
+                await session.commit()
+                await session.refresh(existing)
+            else:
+                await session.flush()
         return existing
 
     conn = DBConnection(
@@ -162,14 +170,17 @@ async def ensure_workspace_demo_connection(
         database_name=database_name,
         username=username,
         encrypted_password=encrypted_password,
-        ssl_mode="prefer",
+        ssl_mode=ssl_mode,
         is_demo=True,
         allow_explain_analyze=False,
         is_active=True,
     )
     session.add(conn)
-    await session.commit()
-    await session.refresh(conn)
+    if commit:
+        await session.commit()
+        await session.refresh(conn)
+    else:
+        await session.flush()
     return conn
 
 
