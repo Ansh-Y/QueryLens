@@ -18,6 +18,16 @@ export function fetchConnections(): Promise<ConnectionSummary[]> {
   return apiFetch<ConnectionSummary[]>("/connections");
 }
 
+export function testConnectionHealth(connectionId: string): Promise<{
+  connection_id: string;
+  status: string;
+  latency_ms: number;
+  tested_at: string;
+  detail?: string;
+}> {
+  return apiFetch(`/connections/${connectionId}/test`, { method: "POST" });
+}
+
 export function validateSqlQuery(sql: string): Promise<QueryValidateResponse> {
   return apiFetch<QueryValidateResponse>("/queries/validate", {
     method: "POST",

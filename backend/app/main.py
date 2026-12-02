@@ -11,6 +11,10 @@ from app.core.config import Settings, get_settings
 from app.core.database import async_app_engine, async_demo_engine
 from app.core.logging import configure_logging
 from app.middleware.request_id import RequestIDMiddleware
+from app.middleware.security import (
+    RequestSizeLimitMiddleware,
+    apply_security_headers_middleware,
+)
 from app.schemas.health import LivenessResponse
 
 
@@ -38,13 +42,28 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    application.add_middleware(RequestSizeLimitMiddleware)
+    application.middleware("http")(apply_security_headers_middleware)
     application.add_middleware(RequestIDMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_origins_list,
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-Workspace-Id",
+            "Idempotency-Key",
+            "X-Request-ID",
+        ],
+        expose_headers=[
+            "X-Request-ID",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "Retry-After",
+        ],
     )
 
     @application.get("/health", response_model=LivenessResponse, tags=["health"])

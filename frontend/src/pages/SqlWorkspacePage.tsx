@@ -21,6 +21,11 @@ import {
   useValidateQuery,
 } from "../hooks/useQueryAnalysis";
 import { ApiError } from "../services/apiClient";
+import {
+  canWriteWorkspaceContent,
+  resolveActiveWorkspaceRole,
+  useAuthStore,
+} from "../stores/authStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 
 const SAMPLE_PRESETS: Array<{ label: string; sql: string }> = [
@@ -112,6 +117,8 @@ export function SqlWorkspacePage() {
   } = useWorkspaceStore();
 
   const [activeTab, setActiveTab] = useState<"tree" | "recommendations" | "json">("tree");
+  const { user, activeWorkspaceId } = useAuthStore();
+  const canAnalyze = canWriteWorkspaceContent(resolveActiveWorkspaceRole(user, activeWorkspaceId));
 
   const connectionsQuery = useConnections();
   const effectiveConnectionId = selectedConnectionId ?? connectionsQuery.data?.[0]?.id ?? null;
@@ -195,8 +202,9 @@ export function SqlWorkspacePage() {
           <button
             type="button"
             onClick={handleAnalyze}
-            disabled={analyzeMutation.isPending || isJobInFlight || !sql.trim()}
-            className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50"
+            disabled={!canAnalyze || analyzeMutation.isPending || isJobInFlight || !sql.trim()}
+            title={!canAnalyze ? "Viewer role cannot submit analysis jobs" : undefined}
+            className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {analyzeMutation.isPending || isJobInFlight ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />

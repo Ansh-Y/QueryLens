@@ -118,18 +118,20 @@ async def test_health_service_reports_ready_and_degraded_branches() -> None:
 async def test_connection_service_security_validations() -> None:
     settings = _settings()
     session = AsyncMock()
+    ws_id = uuid.uuid4()
 
     # 1. Missing connection returns 404 ConnectionValidationError
     with patch(
         "app.services.connection_service.get_connection_by_id", new=AsyncMock(return_value=None)
     ):
         with pytest.raises(ConnectionValidationError) as missing_exc:
-            await resolve_approved_connection(session, settings, uuid.uuid4())
+            await resolve_approved_connection(session, settings, uuid.uuid4(), workspace_id=ws_id)
         assert missing_exc.value.status_code == 404
 
     # 2. Disallowed host rejected with 403
     bad_host_conn = SimpleNamespace(
         id=uuid.uuid4(),
+        workspace_id=ws_id,
         is_demo=True,
         host="evil-external-db.example.com",
     )
@@ -138,22 +140,42 @@ async def test_connection_service_security_validations() -> None:
         new=AsyncMock(return_value=bad_host_conn),
     ):
         with pytest.raises(ConnectionValidationError) as host_exc:
-            await resolve_approved_connection(session, settings, bad_host_conn.id)
+            await resolve_approved_connection(
+                session, settings, bad_host_conn.id, workspace_id=ws_id
+            )
         assert host_exc.value.status_code == 403
 
-    # 3. Default connection resolution falls back cleanly to ensure_demo_connection
-    demo_conn = SimpleNamespace(
+    # 3. Cross-workspace connection rejected with 403
+    other_ws_conn = SimpleNamespace(
         id=uuid.uuid4(),
+        workspace_id=uuid.uuid4(),
         is_demo=True,
         host="demo-postgres",
     )
     with patch(
-        "app.services.connection_service.ensure_default_demo_connection",
+        "app.services.connection_service.get_connection_by_id",
+        new=AsyncMock(return_value=other_ws_conn),
+    ):
+        with pytest.raises(ConnectionValidationError) as ws_exc:
+            await resolve_approved_connection(
+                session, settings, other_ws_conn.id, workspace_id=ws_id
+            )
+        assert ws_exc.value.status_code == 403
+
+    # 4. Default connection resolution provisions workspace-scoped demo connection cleanly
+    demo_conn = SimpleNamespace(
+        id=uuid.uuid4(),
+        workspace_id=ws_id,
+        is_demo=True,
+        host="demo-postgres",
+    )
+    with patch(
+        "app.services.connection_service.ensure_workspace_demo_connection",
         new=AsyncMock(return_value=demo_conn),
     ):
-        resolved = await resolve_approved_connection(session, settings, None)
+        resolved = await resolve_approved_connection(session, settings, None, workspace_id=ws_id)
         assert resolved is demo_conn
-        ensured = await ensure_demo_connection(session, settings)
+        ensured = await ensure_demo_connection(session, settings, workspace_id=ws_id)
         assert ensured is demo_conn
 
 
@@ -440,7 +462,9 @@ async def test_benchmark_measured_runtime_deltas_and_sql_pair_persistence() -> N
         ),
     ):
         with pytest.raises(HTTPException) as not_found_bench:
-            await get_workspace_benchmark(fake_session, uuid.uuid4(), settings=settings)
+            await get_workspace_benchmark(
+                fake_session, uuid.uuid4(), settings=settings, workspace_id=ws_id
+            )
         assert not_found_bench.value.status_code == 404
 
     with (

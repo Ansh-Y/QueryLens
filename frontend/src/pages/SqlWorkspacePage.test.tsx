@@ -2,7 +2,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAuthStore } from "../stores/authStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import { SqlWorkspacePage } from "./SqlWorkspacePage";
 
@@ -66,8 +67,38 @@ function renderWorkspace() {
 }
 
 describe("SqlWorkspacePage", () => {
+  beforeEach(() => {
+    useAuthStore.setState({
+      authStatus: "authenticated",
+      accessToken: "test-access-token",
+      activeWorkspaceId: "00000000-0000-4000-8000-000000000002",
+      user: {
+        id: "user-1",
+        email: "dev@example.com",
+        full_name: "Dev User",
+        is_active: true,
+        created_at: "2026-12-02T00:00:00Z",
+        default_workspace_id: "00000000-0000-4000-8000-000000000002",
+        workspaces: [
+          {
+            workspace_id: "00000000-0000-4000-8000-000000000002",
+            name: "Dev Workspace",
+            slug: "dev-ws",
+            role: "member",
+          },
+        ],
+      },
+    });
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
+    useAuthStore.setState({
+      authStatus: "initializing",
+      accessToken: null,
+      user: null,
+      activeWorkspaceId: null,
+    });
     useWorkspaceStore.setState({
       sql: "SELECT id FROM orders LIMIT 5;",
       selectedConnectionId: null,

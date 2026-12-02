@@ -61,13 +61,15 @@ erDiagram
 | `recommendations` | `ix_recommendations_workspace_rule` | `(workspace_id, rule_id, created_at DESC)` | Powers workspace-level optimization opportunity summaries by rule category. |
 | `saved_queries` | `ix_saved_queries_workspace_created` | `(workspace_id, created_at DESC)` | Fast listing of saved queries per workspace. |
 | `benchmark_runs` | `ix_benchmark_runs_workspace_created` | `(workspace_id, created_at DESC)` | Paginated benchmark history per workspace. |
+| `refresh_tokens` | `ix_refresh_tokens_token_hash`, `ix_refresh_tokens_family_id`, `ix_refresh_tokens_user_id`, `ix_refresh_tokens_expires_at` | `(token_hash)` UNIQUE, `(family_id)`, `(user_id)`, `(expires_at)` | Added in Alembic `0002_phase5_auth_rls`: supports constant-time refresh lookup, atomic token rotation (`replaced_by_token_id`), and reuse family revocation without storing raw token secrets. |
 
 ---
 
 ## Row-Level Security (RLS) Design
 
-Every workspace-scoped table (`db_connections`, `query_runs`, `query_plans`, `recommendations`, `saved_queries`, `benchmark_runs`) carries a `workspace_id` column and has PostgreSQL Row-Level Security enabled in the Alembic schema migration:
+Every workspace-scoped table (`db_connections`, `query_runs`, `query_plans`, `recommendations`, `saved_queries`, `benchmark_runs`) carries a `workspace_id` column and has PostgreSQL Row-Level Security enabled in Alembic migrations (`0001_initial_schema` & `0002_phase5_auth_rls`):
 
-- Policies check `workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid`.
-- Application service layers enforce authorization via RBAC (`workspace_members`) AND set `SET LOCAL app.current_workspace_id = :workspace_id` within scoped transactions when operating under a non-superuser application role.
+- **Non-Superuser Runtime Role (`querylens_runtime`)**: Runtime API and Celery worker pools connect as `querylens_runtime` (`NOSUPERUSER`, `NOINHERIT`, DML-only grants on `public` tables) rather than table-owner `querylens` (which is reserved strictly for Alembic schema migrations).
+- Policies check `workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid` for `SELECT`, `INSERT`, `UPDATE`, and `DELETE`.
+- SQLAlchemy `"after_begin"` listeners combined with explicit `set_async_workspace_context` / `set_sync_workspace_context` bind `SELECT set_config('app.current_workspace_id', :ws_id, true)` (`is_local = true`), ensuring transaction-scoped isolation without leaking settings across connection-pool reuse.
 - Keeping `workspace_id` directly on `query_plans` and `recommendations` eliminates cross-table join lookups inside RLS predicates, preserving single-table index scans.

@@ -39,6 +39,9 @@ test-integration:
 test-frontend:
 	cd frontend && npm test -- --run
 
+test-e2e:
+	cd frontend && npm run test:e2e
+
 test: test-analyzer test-backend test-frontend
 
 lint-backend:

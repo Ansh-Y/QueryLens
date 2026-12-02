@@ -7,8 +7,11 @@ from typing import Literal
 from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies.rate_limit import rate_limit_api, require_workspace_role_with_heavy_limit
+from app.api.dependencies.workspace import WorkspaceContext, require_header_workspace_role
 from app.core.config import Settings, get_settings
 from app.core.database import get_app_db
+from app.core.rbac import Permissions
 from app.schemas.query import (
     QueryAnalyzeRequest,
     QueryAnalyzeResponse,
@@ -30,7 +33,11 @@ from app.services.query_service import (
     validate_sql_query_cached,
 )
 
-router = APIRouter(prefix="/queries", tags=["queries"])
+router = APIRouter(
+    prefix="/queries",
+    tags=["queries"],
+    dependencies=[Depends(rate_limit_api("api"))],
+)
 
 
 @router.get(
@@ -50,7 +57,7 @@ async def query_history(
         default="created_at"
     ),
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.QUERIES_READ)),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> QueryHistoryResponse:
@@ -58,7 +65,7 @@ async def query_history(
     return await get_query_history(
         session,
         settings=settings,
-        workspace_id=x_workspace_id,
+        workspace_id=ctx.workspace_id,
         status_filter=status_filter,
         fingerprint=fingerprint,
         search=search,
@@ -80,7 +87,7 @@ async def autocomplete_sql(
     prefix: str = Query(default="", max_length=64),
     connection_id: uuid.UUID | None = Query(default=None),
     limit: int = Query(default=15, ge=1, le=50),
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.QUERIES_READ)),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> SQLAutocompleteResponse:
@@ -89,7 +96,7 @@ async def autocomplete_sql(
         session,
         settings,
         prefix=prefix,
-        workspace_id=x_workspace_id,
+        workspace_id=ctx.workspace_id,
         connection_id=connection_id,
         limit=limit,
     )
@@ -98,11 +105,11 @@ async def autocomplete_sql(
 @router.post("/validate", response_model=QueryValidateResponse, summary="Validate SQL Query")
 async def validate_query(
     payload: QueryValidateRequest,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.QUERIES_VALIDATE)),
     settings: Settings = Depends(get_settings),
 ) -> QueryValidateResponse:
     """Parse and validate a single read-only PostgreSQL SELECT query via pglast."""
-    return await validate_sql_query_cached(payload.sql, settings, workspace_id=x_workspace_id)
+    return await validate_sql_query_cached(payload.sql, settings, workspace_id=ctx.workspace_id)
 
 
 @router.post(
@@ -114,11 +121,21 @@ async def validate_query(
 async def analyze_query(
     payload: QueryAnalyzeRequest,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ctx: WorkspaceContext = Depends(
+        require_workspace_role_with_heavy_limit(Permissions.QUERIES_ANALYZE, bucket="analyze")
+    ),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> QueryAnalyzeResponse:
     """Validate SQL, persist QueryRun, and enqueue Celery PostgreSQL EXPLAIN job."""
-    return await submit_query_analysis(session, settings, payload, idempotency_key=idempotency_key)
+    return await submit_query_analysis(
+        session,
+        settings,
+        payload,
+        workspace_id=ctx.workspace_id,
+        user_id=ctx.user.id,
+        idempotency_key=idempotency_key,
+    )
 
 
 @router.get(
@@ -128,11 +145,11 @@ async def analyze_query(
 )
 async def get_job_status(
     id: uuid.UUID,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.QUERIES_READ)),
     session: AsyncSession = Depends(get_app_db),
 ) -> QueryJobStatusResponse:
     """Poll lifecycle state (queued, running, completed, failed, timed_out) of an analysis job."""
-    return await get_query_job_status(session, id, workspace_id=x_workspace_id)
+    return await get_query_job_status(session, id, workspace_id=ctx.workspace_id)
 
 
 @router.get(
@@ -142,13 +159,16 @@ async def get_job_status(
 )
 async def get_query_plan(
     id: uuid.UUID,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.QUERIES_READ)),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> QueryPlanResponse:
     """Return raw PostgreSQL EXPLAIN JSON and normalized React Flow tree for a completed run."""
     return await get_query_execution_plan(
-        session, id, workspace_id=x_workspace_id, settings=settings
+        session,
+        id,
+        workspace_id=ctx.workspace_id,
+        settings=settings,
     )
 
 
@@ -159,11 +179,14 @@ async def get_query_plan(
 )
 async def get_recommendations(
     id: uuid.UUID,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.QUERIES_READ)),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> QueryRecommendationsResponse:
     """Return persisted evidence-backed optimization recommendations for a query run."""
     return await get_query_recommendations(
-        session, id, workspace_id=x_workspace_id, settings=settings
+        session,
+        id,
+        workspace_id=ctx.workspace_id,
+        settings=settings,
     )

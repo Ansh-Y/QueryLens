@@ -6,7 +6,35 @@ OpenAPI interactive documentation is exposed in development at `/docs` and `/red
 
 ---
 
-## Implemented Endpoints (Phases 1–4)
+## Implemented Endpoints (Phases 1–5)
+
+### Authentication & Current User
+
+Authentication endpoints use Argon2id password hashing, signed short-lived JWT access tokens (`Authorization: Bearer <token>`), and `HttpOnly` `SameSite=Lax` `/api/v1/auth`-scoped rotating refresh cookies (`ql_refresh_token`). Refresh token secrets and password hashes are never returned in JSON response bodies.
+
+- **`POST /api/v1/auth/register`**: Validate normalized email, display name, and password complexity (`>= 10` chars with upper/lower/digit/symbol), hash password with Argon2id, provision an isolated personal workspace (`owner` role) + controlled demo connection, issue Bearer JWT + refresh cookie (`201 Created` / `409 Conflict` duplicate / `422` weak password / `429` rate limit).
+- **`POST /api/v1/auth/login`**: Constant-time password verification returning identical `401 Invalid email or password.` for missing, inactive, or wrong-password accounts (`200 OK` / `401 Unauthorized` / `429` rate limit).
+- **`POST /api/v1/auth/refresh`**: Accepts cookie (or optional JSON `refresh_token`), locks row `FOR UPDATE`, rotates refresh token, detects reuse and revokes the entire token `family_id` on replay (`200 OK` / `401 Unauthorized` / `429`).
+- **`POST /api/v1/auth/logout`**: Revokes active session token family (invalidating both refresh tokens and active session JWTs) and clears the refresh cookie (`200 OK`).
+- **`GET /api/v1/users/me`**: Returns authenticated user profile (`id`, `email`, `full_name`, `is_active`, `default_workspace_id`, `workspaces[]`) (`200 OK` / `401`).
+
+---
+
+### Workspaces & RBAC Memberships
+
+All endpoints require `Authorization: Bearer <token>`. Roles: `owner` > `admin` > `member` > `viewer`.
+
+- **`GET /api/v1/workspaces`**: List workspaces where caller holds membership (`200 OK` / `401`).
+- **`POST /api/v1/workspaces`**: Create workspace (`owner` membership + isolated demo `DBConnection`) (`201 Created` / `422`).
+- **`GET /api/v1/workspaces/{id}`**: Workspace details (`viewer`+; `403` for non-members, `404` if missing).
+- **`PATCH /api/v1/workspaces/{id}`**: Update workspace name (`owner` or `admin`; `403` for `member`/`viewer`).
+- **`DELETE /api/v1/workspaces/{id}`**: Delete workspace permanently (`owner` only; `403` otherwise; `204 No Content`).
+- **`GET /api/v1/workspaces/{id}/members`**: List workspace members and roles (`viewer`+).
+- **`POST /api/v1/workspaces/{id}/members`**: Invite existing user by email + role (`owner` or `admin`; `admin` cannot assign `owner` -> `403`; `404` unknown user; `409` duplicate member; `201 Created`).
+- **`PATCH /api/v1/workspaces/{id}/members/{user_id}`**: Change member role (`owner`/`admin` with escalation guards; blocks demoting last `owner` -> `400`).
+- **`DELETE /api/v1/workspaces/{id}/members/{user_id}`**: Remove member (`owner`/`admin`; `admin` cannot remove `owner`; blocks removing last `owner` -> `400`; `204 No Content`).
+
+---
 
 ### Health, Readiness & Cache Telemetry
 
@@ -26,14 +54,19 @@ Returns L1 in-memory `LRUCache` and L2 Redis hit/miss counters, invalidation cou
 
 ### Connections
 
+All connection routes require `Authorization: Bearer <token>` and verified workspace membership (`CONNECTIONS_READ`).
+
 #### `GET /api/v1/connections`
-Provisions (idempotently) and returns active allowlisted target database connections for the workspace. Credential fields (`username`, `encrypted_password`) are strictly omitted from responses.
+Provisions (idempotently within the active workspace) and returns active allowlisted target database connections. Credential fields (`username`, `encrypted_password`) are strictly omitted.
+
+#### `POST /api/v1/connections/{id}/test`
+Executes a read-only (`SET LOCAL TRANSACTION READ ONLY`, `SELECT 1`) health check against the allowlisted demo target connection belonging to the active workspace, returning connection status and latency in milliseconds (`200 OK` / `403` / `404`).
 
 ---
 
 ### Query Validation, Analysis, Plans & Recommendations
 
-All query retrieval routes (`/jobs/{id}`, `/{id}/plan`, `/{id}/recommendations`) accept an optional `X-Workspace-Id` header (defaulting to the active demo workspace when omitted) and enforce workspace isolation (`403 Forbidden` on mismatch).
+All `/queries/*` routes require Bearer JWT auth, verified membership via `X-Workspace-Id` (or caller's default workspace when omitted; `403 Forbidden` if not a member, `404` if workspace missing), and rate limiting (`X-RateLimit-*`, `429` + `Retry-After`). Mutating analysis submission (`POST /queries/analyze`) requires `member`+ role (`viewer` receives `403`) and enforces the per-user heavy-operation limiter.
 
 #### `POST /api/v1/queries/validate`
 Parses and validates a single read-only PostgreSQL `SELECT` query via `pglast`, computes its AST-normalized structural template, and generates a 64-character SHA-256 `sql_fingerprint`.
@@ -73,7 +106,7 @@ Returns workspace-isolated prefix suggestions powered by `SQLAutocompleteTrie` c
 
 ### Saved Queries
 
-All routes honor optional `X-Workspace-Id` and enforce strict workspace ownership (`403 Forbidden` across workspaces). SQL inputs on `POST` and `PATCH` are validated through `pglast` read-only `SELECT` AST checks (`422` on DDL/DML/syntax error).
+All routes require Bearer JWT auth and verified workspace membership (`viewer`+ on `GET`; `member`+ on `POST`, `PATCH`, `DELETE`). SQL inputs on `POST` and `PATCH` are validated through `pglast` read-only `SELECT` AST checks (`422` on DDL/DML/syntax error).
 
 - **`GET /api/v1/saved-queries`**: Paginated workspace search (`search`, `page`, `page_size`).
 - **`POST /api/v1/saved-queries`**: Validate SQL, compute SHA-256 `sql_fingerprint`, and persist reusable query (`201 Created`).
@@ -87,14 +120,15 @@ All routes honor optional `X-Workspace-Id` and enforce strict workspace ownershi
 
 Compare before/after query plans and performance deltas without executing DDL or auto-applying suggested indexes.
 
-- **`POST /api/v1/benchmarks`**: Accept either (`baseline_query_run_id`, `optimized_query_run_id`) or (`baseline_sql`, `optimized_sql`) plus `name`, `optimization_label`, `notes`, and `execution_mode` (`"explain"` default, `"explain_analyze"` permitted ONLY on approved demo targets where `allow_explain_analyze=True`; otherwise `403 Forbidden`). Returns `201 Created` with `baseline_metrics`, `optimized_metrics`, and `delta_summary` keeping planner cost distinct from measured runtime (`metric_basis: "planner_estimate" | "measured_runtime"`).
-- **`GET /api/v1/benchmarks`**: Paginated workspace benchmark comparisons (`page`, `page_size`, cached with generation invalidation).
-- **`GET /api/v1/benchmarks/{id}`**: Fetch a single benchmark comparison (`200 OK` / `403` / `404`).
+- **`POST /api/v1/benchmarks`**: Requires `member`+ role and heavy-operation rate limit. Accepts either (`baseline_query_run_id`, `optimized_query_run_id`) or (`baseline_sql`, `optimized_sql`) plus `name`, `optimization_label`, `notes`, and `execution_mode` (`"explain"` default, `"explain_analyze"` permitted ONLY on approved demo targets where `allow_explain_analyze=True`; otherwise `403 Forbidden`). Returns `201 Created` with `baseline_metrics`, `optimized_metrics`, and `delta_summary` keeping planner cost distinct from measured runtime (`metric_basis: "planner_estimate" | "measured_runtime"`).
+- **`GET /api/v1/benchmarks`**: Paginated workspace benchmark comparisons (`viewer`+, cached with generation invalidation).
+- **`GET /api/v1/benchmarks/{id}`**: Fetch a single benchmark comparison (`viewer`+, `200 OK` / `403` / `404`).
 
 ---
 
-## Planned Endpoints (Phase 5)
+## Global Security Responses & Limits
 
-- **Authentication**: `POST /auth/register`, `POST /auth/login`, `POST /auth/refresh`, `POST /auth/logout`, `GET /users/me`
-- **Workspaces**: `POST /workspaces`, `GET /workspaces`, `GET /workspaces/{id}`, `POST /workspaces/{id}/members`
-- **Database Connections**: `POST /connections`, `POST /connections/{id}/test`, `DELETE /connections/{id}`
+- **`401 Unauthorized`**: Missing, expired, revoked, wrong-`iss`/`aud`, or invalidly signed Bearer JWT (or refresh token reuse).
+- **`403 Forbidden`**: Authenticated caller lacks workspace membership or required RBAC role permission.
+- **`413 Payload Too Large`**: Request exceeds `MAX_REQUEST_BODY_BYTES` (default 1 MiB).
+- **`429 Too Many Requests`**: Rate limit exceeded; response includes `Retry-After` and `X-RateLimit-*` headers.

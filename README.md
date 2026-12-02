@@ -4,7 +4,7 @@
 
 QueryLens helps developers diagnose slow PostgreSQL queries by parsing SQL ASTs with `pglast`, normalizing query structures to SHA-256 fingerprints, executing controlled `EXPLAIN` plans asynchronously via Celery and Redis, visualizing execution trees with React Flow, running custom DSA telemetry engines, and generating deterministic, evidence-backed optimization recommendations (`R1`–`R10`).
 
-> **Current Milestone:** Phase 4 Complete (Optimization Rules R6–R10, Custom DSAs [O(1) LRU Cache, O(log K) Indexed Min-Heap Top-K, Workspace-Isolated Trie Autocomplete, Post-Order Plan Traversal, Sliding-Window Latency Spike Detector], Two-Tier Redis Caching & Invalidation, Query History, Saved Queries CRUD, Before/After Benchmarking API, Route/Vendor Code Splitting, Locust Load Testing, and >=89% Backend Coverage).
+> **Current Milestone:** Phase 5 Complete (Production Auth with Argon2id + PyJWT + Rotating Refresh Tokens & Reuse Detection, Workspace RBAC [`owner`/`admin`/`member`/`viewer`], Non-Superuser Runtime PostgreSQL RLS Enforcement, Atomic Redis Lua Sliding-Window Rate Limiting, CORS & Body-Size Hardening, React Auth/Workspace/RBAC UI, Playwright Chromium E2E, and Security Suite — alongside Phases 1–4 AST Analysis, R1–R10 Rules, Custom DSAs, and Benchmarking).
 
 ---
 
@@ -47,6 +47,9 @@ For full details, see:
 - **Custom Data Structures (`analyzer/algorithms/`)**: Hash-Map + Doubly Linked List `LRUCache` O(1), `IndexedMinHeap` / `TopKSlowQueries` O(log K), workspace-isolated `SQLAutocompleteTrie` O(L), `compute_subtree_metrics` post-order tree analysis O(V), and statistical `SlidingWindowLatencyDetector`.
 - **Two-Tier Redis Caching, History, Saved Queries & Benchmarking**: FastAPI REST endpoints for `/connections`, `/queries/validate`, `/queries/analyze`, `/queries/jobs/{id}`, `/queries/{id}/plan`, `/queries/{id}/recommendations`, `/queries/history`, `/queries/autocomplete`, `/saved-queries`, `/benchmarks`, and `/health/cache`; Celery worker + graceful Redis L2 / LRU L1 fallback; and lazy-split React Workspace, History, Saved Queries, Execution Plan Explorer, and Benchmarks UI.
 
+- **Production Auth & Workspace RBAC (Phase 5)**: Argon2id password hashing (`pwdlib`), PyJWT access tokens (`iss`/`aud`/`exp`/`jti`/`fid` verification), opaque 384-bit rotating refresh tokens persisted as SHA-256 hashes in `refresh_tokens` with reuse-detection family revocation, HttpOnly cookie + memory-only access token handling, multi-tenant workspaces with `owner`/`admin`/`member`/`viewer` RBAC permissions, and live React Auth, Workspace Switcher, Connections probe, and Member Administration UI.
+- **PostgreSQL Runtime RLS & API Hardening**: Runtime API and Celery worker sessions connect via non-superuser `querylens_runtime` (`NOSUPERUSER`, `NOINHERIT`) and bind transaction-local `SET LOCAL app.current_workspace_id` across all 6 workspace-owned tables; protected by atomic Redis Lua sliding-window rate limiting (`429` + `Retry-After`), pure-ASGI request size caps (`413`), strict CORS allowlists, security headers, and log secret redaction.
+
 ---
 
 ## Quick Start (Docker Compose)
@@ -64,7 +67,7 @@ For full details, see:
    make seed-demo
    ```
 4. Verify endpoints:
-   - Frontend: `http://localhost:5173`
+   - Frontend: `http://localhost:5173` (sign up via `/register` or sign in at `/login`)
    - Backend Health: `http://localhost:8000/api/v1/health/ready`
    - OpenAPI Docs: `http://localhost:8000/docs`
 
@@ -74,7 +77,8 @@ For full details, see:
 
 - `make lint` — Run Ruff lint/format checks, Mypy (`backend/app`, `analyzer`), ESLint, and TypeScript (`tsc -b`)
 - `make test` — Run `analyzer/tests`, `backend/tests` (with coverage), and `frontend` Vitest suite
-- `make test-integration` — Run real PostgreSQL + Redis + Celery E2E integration tests against Docker Compose
+- `make test-integration` — Run real PostgreSQL + Redis + Celery E2E integration, RLS isolation, and live security tests against Docker Compose
+- `make test-e2e` — Run headless Chromium Playwright E2E tests against live Docker Compose (`cd frontend && npm run test:e2e`)
 - `.venv/bin/python infrastructure/scripts/benchmark_phase3.py` — Run analyzer rule micro-benchmarks against `querylens_demo`
 - `PYTHONPATH=. .venv/bin/python infrastructure/scripts/benchmark_dsa.py` — Compare custom DSA implementations against naive baselines
 - `.venv/bin/locust -f infrastructure/load-tests/locustfile.py --host http://localhost:8000 --users 12 --spawn-rate 6 --run-time 20s --headless` — Run controlled Locust load tests against live API containers

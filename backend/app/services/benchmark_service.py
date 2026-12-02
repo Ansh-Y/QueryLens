@@ -28,7 +28,6 @@ from app.repositories.benchmark_repo import (
     get_benchmark_run_by_id,
     list_benchmark_runs,
 )
-from app.repositories.connection_repo import DEFAULT_DEMO_USER_ID, DEFAULT_DEMO_WORKSPACE_ID
 from app.repositories.query_repo import get_query_run_with_plan
 from app.schemas.benchmark import (
     BenchmarkCreateRequest,
@@ -46,9 +45,8 @@ from app.services.cache_service import (
 from app.services.connection_service import ConnectionValidationError, resolve_approved_connection
 
 
-def _enforce_benchmark_workspace(item: BenchmarkRun, workspace_id: uuid.UUID | None) -> None:
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
-    if item.workspace_id != authorized:
+def _enforce_benchmark_workspace(item: BenchmarkRun, workspace_id: uuid.UUID) -> None:
+    if item.workspace_id != workspace_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied: benchmark run does not belong to the active workspace.",
@@ -339,6 +337,7 @@ async def _run_and_persist_sql_side(
     sql_fingerprint: str | None,
     sql_metadata: ParsedSQLMetadata | None,
     execution_mode: ExplainExecutionMode,
+    user_id: uuid.UUID | None = None,
 ) -> QueryRun:
     raw_plan, table_stats, index_metadata = await _execute_controlled_explain(
         connection,
@@ -359,6 +358,7 @@ async def _run_and_persist_sql_side(
         id=uuid.uuid4(),
         workspace_id=connection.workspace_id,
         connection_id=connection.id,
+        user_id=user_id,
         raw_sql=raw_sql,
         normalized_sql=normalized_sql,
         sql_fingerprint=sql_fingerprint,
@@ -425,10 +425,11 @@ async def create_benchmark_comparison(
     settings: Settings,
     payload: BenchmarkCreateRequest,
     *,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
 ) -> BenchmarkRunResponse:
     """Execute or pair baseline and optimized queries and persist comparative benchmark results."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
+    authorized = workspace_id
 
     if payload.baseline_query_run_id and payload.optimized_query_run_id:
         baseline_run = await get_query_run_with_plan(session, payload.baseline_query_run_id)
@@ -474,15 +475,14 @@ async def create_benchmark_comparison(
             )
 
         try:
-            connection = await resolve_approved_connection(session, settings, payload.connection_id)
+            connection = await resolve_approved_connection(
+                session,
+                settings,
+                payload.connection_id,
+                workspace_id=authorized,
+            )
         except ConnectionValidationError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
-
-        if connection.workspace_id != authorized:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Access denied: connection belongs to another workspace.",
-            )
 
         try:
             base_fp: str | None = fingerprint_sql(payload.baseline_sql).fingerprint
@@ -502,6 +502,7 @@ async def create_benchmark_comparison(
             sql_fingerprint=base_fp,
             sql_metadata=base_val.metadata,
             execution_mode=payload.execution_mode,
+            user_id=user_id,
         )
         optimized_run = await _run_and_persist_sql_side(
             session,
@@ -512,6 +513,7 @@ async def create_benchmark_comparison(
             sql_fingerprint=opt_fp,
             sql_metadata=opt_val.metadata,
             execution_mode=payload.execution_mode,
+            user_id=user_id,
         )
         connection_id = connection.id
         target_workspace_id = connection.workspace_id
@@ -530,9 +532,7 @@ async def create_benchmark_comparison(
         connection_id=connection_id,
         baseline_query_run_id=baseline_run.id,
         optimized_query_run_id=optimized_run.id,
-        created_by=DEFAULT_DEMO_USER_ID
-        if target_workspace_id == DEFAULT_DEMO_WORKSPACE_ID
-        else None,
+        created_by=user_id,
         name=payload.name,
         notes=payload.notes,
         status_value="completed",
@@ -554,12 +554,12 @@ async def list_workspace_benchmarks(
     session: AsyncSession,
     *,
     settings: Settings,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
     page: int = 1,
     page_size: int = 20,
 ) -> BenchmarkListResponse:
     """List paginated benchmark runs scoped strictly to `workspace_id`."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
+    authorized = workspace_id
     cache = get_cache_service()
     gen = await cache.get_namespace_generation(settings, authorized, "benchmarks")
     params_key = hash_cache_params({"gen": gen, "page": page, "page_size": page_size})
@@ -604,10 +604,10 @@ async def get_workspace_benchmark(
     benchmark_id: uuid.UUID,
     *,
     settings: Settings,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
 ) -> BenchmarkRunResponse:
     """Retrieve one benchmark comparison enforcing workspace ownership."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
+    authorized = workspace_id
     cache = get_cache_service()
     cached = await cache.get_json(
         settings,

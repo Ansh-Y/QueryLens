@@ -1,6 +1,7 @@
 """Application configuration loaded from environment variables."""
 
 from functools import lru_cache
+from typing import Literal
 from urllib.parse import quote_plus
 
 from pydantic import Field
@@ -23,13 +24,18 @@ class Settings(BaseSettings):
     api_v1_prefix: str = Field(default="/api/v1")
     log_level: str = Field(default="INFO")
 
-    # Application database (control plane)
+    # Application database (control plane — owner for migrations, restricted role for runtime)
     app_db_host: str = Field(default="localhost")
     app_db_port: int = Field(default=5432)
     app_db_name: str = Field(default="querylens_app")
     app_db_user: str = Field(default="querylens")
     app_db_password: str = Field(default="")
     app_database_url_override: str | None = Field(default=None, alias="APP_DATABASE_URL")
+    app_runtime_db_user: str = Field(default="querylens_runtime")
+    app_runtime_db_password: str = Field(default="")
+    app_runtime_database_url_override: str | None = Field(
+        default=None, alias="APP_RUNTIME_DATABASE_URL"
+    )
 
     # Controlled demo target database (data plane)
     demo_db_host: str = Field(default="localhost")
@@ -48,8 +54,27 @@ class Settings(BaseSettings):
     credential_encryption_key: str = Field(default="")
     jwt_secret_key: str = Field(default="")
     jwt_algorithm: str = Field(default="HS256")
-    access_token_expire_minutes: int = Field(default=30)
-    refresh_token_expire_days: int = Field(default=7)
+    jwt_issuer: str = Field(default="querylens-api")
+    jwt_audience: str = Field(default="querylens-app")
+    access_token_expire_minutes: int = Field(default=30, ge=1, le=120)
+    refresh_token_expire_days: int = Field(default=7, ge=1, le=90)
+    refresh_cookie_name: str = Field(default="ql_refresh_token")
+    cookie_secure: bool = Field(default=False)
+    cookie_samesite: Literal["lax", "strict", "none"] = Field(default="lax")
+    auth_password_min_length: int = Field(default=10, ge=8, le=128)
+
+    # API hardening & distributed rate limiting
+    rate_limit_enabled: bool = Field(default=True)
+    rate_limit_auth_requests: int = Field(default=10, ge=1, le=1000)
+    rate_limit_auth_window_seconds: int = Field(default=60, ge=1, le=3600)
+    rate_limit_api_requests: int = Field(default=120, ge=1, le=10000)
+    rate_limit_api_window_seconds: int = Field(default=60, ge=1, le=3600)
+    rate_limit_heavy_requests: int = Field(default=20, ge=1, le=1000)
+    rate_limit_heavy_window_seconds: int = Field(default=60, ge=1, le=3600)
+    rate_limit_fail_open: bool = Field(default=True)
+    rate_limit_auth_fail_closed: bool = Field(default=False)
+    trusted_proxy_ips: str = Field(default="")
+    max_request_body_bytes: int = Field(default=1_048_576, ge=1024, le=10_485_760)
 
     # Target query execution guardrails
     allowed_target_hosts: str = Field(default="demo-postgres,localhost,127.0.0.1")
@@ -62,7 +87,7 @@ class Settings(BaseSettings):
 
     @property
     def app_database_url(self) -> str:
-        """SQLAlchemy psycopg3 URL for the Application PostgreSQL database."""
+        """SQLAlchemy psycopg3 URL for the Application PostgreSQL database (migrations/admin)."""
         if self.app_database_url_override:
             return self.app_database_url_override
         user = quote_plus(self.app_db_user)
@@ -71,6 +96,25 @@ class Settings(BaseSettings):
             f"postgresql+psycopg://{user}:{password}"
             f"@{self.app_db_host}:{self.app_db_port}/{self.app_db_name}"
         )
+
+    @property
+    def app_runtime_database_url(self) -> str:
+        """SQLAlchemy psycopg3 URL for non-superuser runtime DB operations (enforces RLS)."""
+        if self.app_runtime_database_url_override:
+            return self.app_runtime_database_url_override
+        if self.app_runtime_db_password:
+            user = quote_plus(self.app_runtime_db_user)
+            password = quote_plus(self.app_runtime_db_password)
+            return (
+                f"postgresql+psycopg://{user}:{password}"
+                f"@{self.app_db_host}:{self.app_db_port}/{self.app_db_name}"
+            )
+        return self.app_database_url
+
+    @property
+    def uses_restricted_runtime_role(self) -> bool:
+        """Return True when runtime traffic is configured with non-owner/non-superuser creds."""
+        return bool(self.app_runtime_database_url_override or self.app_runtime_db_password)
 
     @property
     def demo_database_url(self) -> str:
@@ -105,6 +149,11 @@ class Settings(BaseSettings):
     def cors_origins_list(self) -> list[str]:
         """Configured CORS allowed origins."""
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def trusted_proxy_ips_set(self) -> set[str]:
+        """Explicitly trusted reverse-proxy peer IPs permitted to supply X-Forwarded-For."""
+        return {ip.strip() for ip in self.trusted_proxy_ips.split(",") if ip.strip()}
 
 
 @lru_cache

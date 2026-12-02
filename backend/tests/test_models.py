@@ -8,6 +8,7 @@ def test_all_nine_core_tables_registered() -> None:
         "users",
         "workspaces",
         "workspace_members",
+        "refresh_tokens",
         "db_connections",
         "query_runs",
         "query_plans",

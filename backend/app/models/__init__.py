@@ -1,5 +1,6 @@
-"""ORM model registry ensuring Alembic discovers all nine Application DB tables."""
+"""ORM model registry ensuring Alembic discovers all Application DB tables."""
 
+from app.models.auth import RefreshToken
 from app.models.base import Base
 from app.models.benchmark import BenchmarkRun
 from app.models.connection import DBConnection
@@ -17,6 +18,7 @@ __all__ = [
     "QueryPlan",
     "QueryRun",
     "Recommendation",
+    "RefreshToken",
     "SavedQuery",
     "User",
     "Workspace",

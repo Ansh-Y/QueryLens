@@ -46,11 +46,12 @@
 - Implement workspace-isolated `GET /api/v1/queries/history`, `GET /api/v1/queries/autocomplete`, `/api/v1/saved-queries` CRUD, and `/api/v1/benchmarks` (planner-only `EXPLAIN` default + gated `EXPLAIN ANALYZE` safety checks), plus matching React pages and Monaco autocomplete integration.
 - Optimize frontend production bundle via route-level `React.lazy` splitting and Vite/Rolldown vendor chunks (`88.58 kB` entry JS chunk, zero >500 kB chunks), raise backend unit coverage to >=85%, and run controlled Locust API load testing (`docs/benchmarks.md`).
 
-### Phase 5: Production Security, Auth & Full QA
-- Implement JWT auth (`/auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`, `/users/me`) and workspace RBAC (`/workspaces`, `/connections`).
-- Enforce RLS session scoping (`app.current_workspace_id`) and Redis-backed API rate limiting.
-- Expand backend test coverage to >=85%, React Testing Library suites, Playwright E2E journey tests, and k6/Locust load tests.
-- Finalize complete API documentation, screenshots, and benchmark reports.
+### Phase 5: Production Security, Auth & Full QA (Completed)
+- Implement Argon2id authentication, strict PyJWT access tokens (`iss`/`aud`/`exp`/`jti`/`fid`), rotating SHA-256 hashed refresh tokens with reuse-detection family revocation (`refresh_tokens`, Alembic `0002_phase5_auth_rls`), HttpOnly cookies, and `/auth/register`, `/auth/login`, `/auth/refresh`, `/auth/logout`, `/users/me`.
+- Implement multi-tenant Workspace CRUD and RBAC (`owner`, `admin`, `member`, `viewer`) across `/workspaces` and `/workspaces/{id}/members*` with privilege-escalation and last-owner guards, protecting all `/connections`, `/queries/*`, `/saved-queries`, and `/benchmarks` routes.
+- Switch runtime FastAPI and Celery worker database engines to the non-superuser `querylens_runtime` role enforcing PostgreSQL RLS via transaction-local `SET LOCAL app.current_workspace_id` (`after_begin` listener) and verify zero pool leakage against live PostgreSQL.
+- Harden API security with atomic Redis Lua sliding-window rate limiting, pure-ASGI request body size limits (`413`), strict CORS allowlists, security headers, and log secret redaction.
+- Build full frontend Authentication, route guards, single-flight silent 401 refresh, Header Workspace Switcher/Creator, Connections health probe, RBAC Settings member management, and role-aware controls, verified via Vitest, security tests, and Playwright Chromium E2E against live Docker Compose.
 
 ---
 

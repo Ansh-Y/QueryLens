@@ -1,6 +1,7 @@
 """Unit tests for Benchmark comparison APIs and EXPLAIN security guardrails."""
 
 import uuid
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -8,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 from cryptography.fernet import Fernet
 from httpx import AsyncClient
 
+from app.api.dependencies.auth import get_current_user
 from app.core.config import Settings, get_settings
 from app.core.database import get_app_db
 from app.main import app
@@ -20,6 +22,36 @@ def _settings() -> Settings:
         credential_encryption_key=Fernet.generate_key().decode("utf-8"),
         demo_db_readonly_password="demo-ro-password",
         allowed_target_hosts="demo-postgres,localhost,127.0.0.1",
+        rate_limit_enabled=False,
+    )
+
+
+def _bind_auth_workspace(stack: ExitStack, ws_id: uuid.UUID, role: str = "member") -> None:
+    user = SimpleNamespace(id=uuid.uuid4(), email="dev@example.com", is_active=True)
+    ws = SimpleNamespace(id=ws_id, name="Test Workspace", slug="test-ws", owner_id=user.id)
+    member = SimpleNamespace(id=uuid.uuid4(), workspace_id=ws_id, user_id=user.id, role=role)
+    app.dependency_overrides[get_current_user] = lambda: user
+
+    async def _get_ws(_s: object, target_id: uuid.UUID) -> SimpleNamespace | None:
+        return (
+            ws if target_id == ws_id else SimpleNamespace(id=target_id, name="Other", slug="other")
+        )
+
+    async def _get_mem(
+        _s: object, *, workspace_id: uuid.UUID, user_id: uuid.UUID
+    ) -> SimpleNamespace | None:
+        _ = user_id
+        return member if workspace_id == ws_id else None
+
+    async def _get_def(_s: object, _uid: uuid.UUID) -> tuple[SimpleNamespace, SimpleNamespace]:
+        return ws, member
+
+    stack.enter_context(patch("app.api.dependencies.workspace.get_workspace_by_id", new=_get_ws))
+    stack.enter_context(
+        patch("app.api.dependencies.workspace.get_workspace_membership", new=_get_mem)
+    )
+    stack.enter_context(
+        patch("app.api.dependencies.workspace.get_default_membership_for_user", new=_get_def)
     )
 
 
@@ -106,17 +138,23 @@ async def test_benchmark_pair_existing_runs_and_enforces_workspace(
         return record
 
     try:
-        with (
-            patch("app.services.benchmark_service.get_cache_service", return_value=fake_cache),
-            patch(
-                "app.services.benchmark_service.get_query_run_with_plan",
-                new=AsyncMock(side_effect=[base_run, opt_run]),
-            ),
-            patch(
-                "app.services.benchmark_service.create_benchmark_run",
-                side_effect=fake_create_bench,
-            ),
-        ):
+        with ExitStack() as stack:
+            _bind_auth_workspace(stack, ws_id)
+            stack.enter_context(
+                patch("app.services.benchmark_service.get_cache_service", return_value=fake_cache)
+            )
+            stack.enter_context(
+                patch(
+                    "app.services.benchmark_service.get_query_run_with_plan",
+                    new=AsyncMock(side_effect=[base_run, opt_run]),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "app.services.benchmark_service.create_benchmark_run",
+                    side_effect=fake_create_bench,
+                )
+            )
             create_resp = await api_client.post(
                 "/api/v1/benchmarks",
                 json={
@@ -135,17 +173,23 @@ async def test_benchmark_pair_existing_runs_and_enforces_workspace(
         assert "not measured" in body["delta_summary"]["comparison_summary"].lower()
 
         stored = created_holder[0]
-        with (
-            patch("app.services.benchmark_service.get_cache_service", return_value=fake_cache),
-            patch(
-                "app.services.benchmark_service.list_benchmark_runs",
-                new=AsyncMock(return_value=([stored], 1)),
-            ),
-            patch(
-                "app.services.benchmark_service.get_benchmark_run_by_id",
-                new=AsyncMock(return_value=stored),
-            ),
-        ):
+        with ExitStack() as stack:
+            _bind_auth_workspace(stack, ws_id)
+            stack.enter_context(
+                patch("app.services.benchmark_service.get_cache_service", return_value=fake_cache)
+            )
+            stack.enter_context(
+                patch(
+                    "app.services.benchmark_service.list_benchmark_runs",
+                    new=AsyncMock(return_value=([stored], 1)),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "app.services.benchmark_service.get_benchmark_run_by_id",
+                    new=AsyncMock(return_value=stored),
+                )
+            )
             list_resp = await api_client.get("/api/v1/benchmarks")
             get_ok = await api_client.get(f"/api/v1/benchmarks/{bench_id}")
             get_forbidden = await api_client.get(
@@ -182,22 +226,24 @@ async def test_benchmark_rejects_dml_and_blocks_explain_analyze_unless_permitted
     app.dependency_overrides[get_app_db] = lambda: AsyncMock()
     app.dependency_overrides[get_settings] = _settings
     try:
-        # Validation rejects DML statements immediately cleanly.
-        dml_resp = await api_client.post(
-            "/api/v1/benchmarks",
-            json={
-                "name": "Invalid DML",
-                "baseline_sql": "DELETE FROM orders",
-                "optimized_sql": "SELECT 1",
-            },
-        )
-        assert dml_resp.status_code == 422
+        with ExitStack() as stack:
+            _bind_auth_workspace(stack, ws_id)
+            dml_resp = await api_client.post(
+                "/api/v1/benchmarks",
+                json={
+                    "name": "Invalid DML",
+                    "baseline_sql": "DELETE FROM orders",
+                    "optimized_sql": "SELECT 1",
+                },
+            )
+            assert dml_resp.status_code == 422
 
-        # EXPLAIN ANALYZE requires explicit allow_explain_analyze=True on controlled demo DB.
-        with patch(
-            "app.services.benchmark_service.resolve_approved_connection",
-            new=AsyncMock(return_value=conn_no_analyze),
-        ):
+            stack.enter_context(
+                patch(
+                    "app.services.benchmark_service.resolve_approved_connection",
+                    new=AsyncMock(return_value=conn_no_analyze),
+                )
+            )
             forbidden_rt = await api_client.post(
                 "/api/v1/benchmarks",
                 json={

@@ -1,7 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect } from "react";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { PublicOnlyRoute, RequireAuth } from "./components/auth/AuthGuard";
 import { AppLayout } from "./components/common/AppLayout";
+import { refreshAccessSession } from "./services/apiClient";
+import { useAuthStore } from "./stores/authStore";
 
 const DashboardPage = lazy(() =>
   import("./pages/DashboardPage").then((m) => ({ default: m.DashboardPage })),
@@ -51,24 +54,118 @@ function PageLoadingFallback() {
   );
 }
 
-export function AppRoutes() {
+function ProtectedShell({ children }: { children: React.ReactNode }) {
   return (
-    <AppLayout>
-      <Suspense fallback={<PageLoadingFallback />}>
-        <Routes>
-          <Route path="/" element={<DashboardPage />} />
-          <Route path="/workspace" element={<SqlWorkspacePage />} />
-          <Route path="/plans" element={<ExecutionPlanPage />} />
-          <Route path="/recommendations" element={<RecommendationsPage />} />
-          <Route path="/history" element={<HistoryPage />} />
-          <Route path="/saved-queries" element={<SavedQueriesPage />} />
-          <Route path="/benchmarks" element={<BenchmarksPage />} />
-          <Route path="/connections" element={<ConnectionsPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="/login" element={<LoginPage />} />
-        </Routes>
-      </Suspense>
-    </AppLayout>
+    <RequireAuth>
+      <AppLayout>
+        <Suspense fallback={<PageLoadingFallback />}>{children}</Suspense>
+      </AppLayout>
+    </RequireAuth>
+  );
+}
+
+export function AppRoutes() {
+  useEffect(() => {
+    if (useAuthStore.getState().authStatus === "initializing") {
+      void refreshAccessSession();
+    }
+  }, []);
+
+  return (
+    <Routes>
+      <Route
+        path="/login"
+        element={
+          <PublicOnlyRoute>
+            <Suspense fallback={<PageLoadingFallback />}>
+              <LoginPage key="login" initialMode="login" />
+            </Suspense>
+          </PublicOnlyRoute>
+        }
+      />
+      <Route
+        path="/register"
+        element={
+          <PublicOnlyRoute>
+            <Suspense fallback={<PageLoadingFallback />}>
+              <LoginPage key="register" initialMode="register" />
+            </Suspense>
+          </PublicOnlyRoute>
+        }
+      />
+      <Route
+        path="/"
+        element={
+          <ProtectedShell>
+            <DashboardPage />
+          </ProtectedShell>
+        }
+      />
+      <Route
+        path="/workspace"
+        element={
+          <ProtectedShell>
+            <SqlWorkspacePage />
+          </ProtectedShell>
+        }
+      />
+      <Route
+        path="/plans"
+        element={
+          <ProtectedShell>
+            <ExecutionPlanPage />
+          </ProtectedShell>
+        }
+      />
+      <Route
+        path="/recommendations"
+        element={
+          <ProtectedShell>
+            <RecommendationsPage />
+          </ProtectedShell>
+        }
+      />
+      <Route
+        path="/history"
+        element={
+          <ProtectedShell>
+            <HistoryPage />
+          </ProtectedShell>
+        }
+      />
+      <Route
+        path="/saved-queries"
+        element={
+          <ProtectedShell>
+            <SavedQueriesPage />
+          </ProtectedShell>
+        }
+      />
+      <Route
+        path="/benchmarks"
+        element={
+          <ProtectedShell>
+            <BenchmarksPage />
+          </ProtectedShell>
+        }
+      />
+      <Route
+        path="/connections"
+        element={
+          <ProtectedShell>
+            <ConnectionsPage />
+          </ProtectedShell>
+        }
+      />
+      <Route
+        path="/settings"
+        element={
+          <ProtectedShell>
+            <SettingsPage />
+          </ProtectedShell>
+        }
+      />
+    </Routes>
   );
 }
 

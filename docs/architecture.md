@@ -85,6 +85,13 @@ QueryLens is a SQL Performance Analyzer and Database Optimization Platform desig
 - `docs/`: Technical architecture, database design, security model, API documentation, implementation plan, and benchmarks.
 - `.github/workflows/`: Modular CI workflows for backend, frontend, integration, Docker builds, and dependency security checks.
 
+## Security, RBAC & Runtime RLS Architecture (Phase 5)
+
+- **ASGI Middleware Stack (`backend/app/main.py`)**: Inbound HTTP traffic passes cleanly through `CORSMiddleware` (explicit origin/method/header allowlists) -> `RequestIDMiddleware` (`X-Request-ID`) -> `apply_security_headers_middleware` (security headers + `X-RateLimit-*` propagation) -> `RequestSizeLimitMiddleware` (`413` on oversized `Content-Length` or chunked streams).
+- **Auth & RBAC Dependencies (`api/dependencies/auth.py`, `api/dependencies/workspace.py`)**: `get_current_user` verifies `Authorization: Bearer <jwt>` signatures, issuer, audience, expiration, and active refresh-token `family_id` in PostgreSQL; `require_header_workspace_role` / `require_path_workspace_role` validate explicit `workspace_members` records, enforce role permissions (`backend/app/core/rbac.py`), and call `set_async_workspace_context`.
+- **Non-Superuser Runtime DB Role & Worker Isolation**: Runtime API (`async_app_engine`) and Celery workers (`sync_app_engine`) connect via `querylens_runtime` (`NOSUPERUSER`), relying on SQLAlchemy `"after_begin"` listeners (`SELECT set_config('app.current_workspace_id', :ws_id, true)`) so RLS policies execute in every transaction and automatically reset at commit/rollback. Background jobs receive explicit `(query_run_id, workspace_id)` arguments and bind RLS context before reading `QueryRun`.
+- **Frontend Auth & State Architecture (`frontend/src/`)**: `useAuthStore` retains short-lived access JWTs strictly in JavaScript memory while the HttpOnly `ql_refresh_token` cookie enables silent `POST /api/v1/auth/refresh` bootstrap on reload and deduplicated single-flight 401 token retry in `apiClient.ts`. Protected routes render inside `RequireAuth`, header workspace switching resets active job/connection selections and React Query keys include `activeWorkspaceId`.
+
 ## Two-Tier Caching & DSA Pipeline Architecture (Phase 4)
 
 - **Cache Service (`backend/app/services/cache_service.py`)**:

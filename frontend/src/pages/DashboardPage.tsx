@@ -1,46 +1,104 @@
-import { Activity, Clock, Gauge, Lightbulb } from "lucide-react";
-import { EmptyState } from "../components/common/EmptyState";
+import { Activity, Bookmark, Database, Gauge } from "lucide-react";
+import { Link } from "react-router-dom";
 import { HealthStatusPanel } from "../components/dashboard/HealthStatusPanel";
+import {
+  useBenchmarks,
+  useConnections,
+  useQueryHistory,
+  useSavedQueries,
+} from "../hooks/useQueryAnalysis";
+import { useAuthStore } from "../stores/authStore";
 
 export function DashboardPage() {
+  const { user, activeWorkspaceId } = useAuthStore();
+  const activeWs =
+    user?.workspaces.find((w) => w.workspace_id === activeWorkspaceId) ?? user?.workspaces[0];
+
+  const connectionsQuery = useConnections();
+  const historyQuery = useQueryHistory({ page: 1, page_size: 5 });
+  const savedQuery = useSavedQueries({ page: 1, page_size: 1 });
+  const benchmarksQuery = useBenchmarks({ page: 1, page_size: 1 });
+
+  const analyzedCount = historyQuery.data?.total_count ?? 0;
+  const savedCount = savedQuery.data?.total_count ?? 0;
+  const benchmarkCount = benchmarksQuery.data?.total_count ?? 0;
+  const connectionCount = connectionsQuery.data?.length ?? 0;
+
   return (
     <div className="mx-auto max-w-6xl space-y-6">
-      <div>
-        <h1 className="text-lg font-semibold tracking-tight text-[var(--ql-text)]">
-          Overview Dashboard
-        </h1>
-        <p className="mt-1 text-xs text-[var(--ql-text-muted)]">
-          Control-plane observability, execution metrics, and optimization opportunities.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-lg font-semibold tracking-tight text-[var(--ql-text)]">
+            Overview Dashboard
+          </h1>
+          <p className="mt-1 text-xs text-[var(--ql-text-muted)]">
+            {activeWs
+              ? `Workspace "${activeWs.name}" observability, SQL analysis telemetry, and optimization summaries.`
+              : "Control-plane observability, execution metrics, and optimization opportunities."}
+          </p>
+        </div>
+        <Link
+          to="/workspace"
+          className="rounded-md bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+        >
+          Open SQL Workspace
+        </Link>
       </div>
 
       <HealthStatusPanel />
 
-      <div className="grid gap-4 md:grid-cols-2">
-        <EmptyState
-          icon={Activity}
-          title="No Query Execution Telemetry Yet"
-          description="Analyzed query counts, average execution latency, and execution trends will appear here once queries are submitted to PostgreSQL EXPLAIN."
-          phaseLabel="Phase 2: SQL Analysis Pipeline"
-        />
-        <EmptyState
-          icon={Clock}
-          title="Slowest Queries (Top-K) Empty"
-          description="Top-K slowest queries ranked by actual execution time and buffer reads will populate from query_runs."
-          phaseLabel="Phase 4: Min-Heap Top-K Ranking"
-        />
-        <EmptyState
-          icon={Lightbulb}
-          title="No Optimization Recommendations Yet"
-          description="Evidence-backed recommendations (R1–R10) from parsed execution plans will populate once analysis jobs complete."
-          phaseLabel="Phase 3–4: Rule Engine"
-        />
-        <EmptyState
-          icon={Gauge}
-          title="No Benchmarks Recorded"
-          description="Before/after planning time, execution time, and buffer delta comparisons will appear when benchmark runs are created."
-          phaseLabel="Phase 4: Benchmarking"
-        />
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <Link
+          to="/history"
+          className="rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] p-4 hover:border-sky-500/40"
+        >
+          <div className="flex items-center justify-between text-xs text-[var(--ql-text-muted)]">
+            <span>Analyzed Queries</span>
+            <Activity className="h-4 w-4 text-sky-400" />
+          </div>
+          <div className="mt-2 font-mono text-2xl font-semibold text-[var(--ql-text)]">
+            {analyzedCount}
+          </div>
+        </Link>
+
+        <Link
+          to="/saved-queries"
+          className="rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] p-4 hover:border-sky-500/40"
+        >
+          <div className="flex items-center justify-between text-xs text-[var(--ql-text-muted)]">
+            <span>Saved Queries</span>
+            <Bookmark className="h-4 w-4 text-amber-400" />
+          </div>
+          <div className="mt-2 font-mono text-2xl font-semibold text-[var(--ql-text)]">
+            {savedCount}
+          </div>
+        </Link>
+
+        <Link
+          to="/benchmarks"
+          className="rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] p-4 hover:border-sky-500/40"
+        >
+          <div className="flex items-center justify-between text-xs text-[var(--ql-text-muted)]">
+            <span>Benchmarks Run</span>
+            <Gauge className="h-4 w-4 text-emerald-400" />
+          </div>
+          <div className="mt-2 font-mono text-2xl font-semibold text-[var(--ql-text)]">
+            {benchmarkCount}
+          </div>
+        </Link>
+
+        <Link
+          to="/connections"
+          className="rounded-lg border border-[var(--ql-border)] bg-[var(--ql-surface)] p-4 hover:border-sky-500/40"
+        >
+          <div className="flex items-center justify-between text-xs text-[var(--ql-text-muted)]">
+            <span>Active Connections</span>
+            <Database className="h-4 w-4 text-purple-400" />
+          </div>
+          <div className="mt-2 font-mono text-2xl font-semibold text-[var(--ql-text)]">
+            {connectionCount}
+          </div>
+        </Link>
       </div>
     </div>
   );

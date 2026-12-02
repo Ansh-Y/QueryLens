@@ -1,7 +1,7 @@
 """Unit tests for Redis L2 + LRU L1 caching, invalidation, query history, and saved queries."""
 
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -10,6 +10,7 @@ from cryptography.fernet import Fernet
 from httpx import AsyncClient
 from redis.exceptions import ConnectionError as RedisConnectionError
 
+from app.api.dependencies.auth import get_current_user
 from app.core.config import Settings, get_settings
 from app.core.database import get_app_db
 from app.main import app
@@ -23,6 +24,36 @@ def _settings() -> Settings:
         demo_db_readonly_password="demo-ro-password",
         allowed_target_hosts="demo-postgres,localhost,127.0.0.1",
         redis_url="redis://localhost:6379/0",
+        rate_limit_enabled=False,
+    )
+
+
+def _bind_auth_workspace(stack: ExitStack, ws_id: uuid.UUID, role: str = "member") -> None:
+    user = SimpleNamespace(id=uuid.uuid4(), email="dev@example.com", is_active=True)
+    ws = SimpleNamespace(id=ws_id, name="Test Workspace", slug="test-ws", owner_id=user.id)
+    member = SimpleNamespace(id=uuid.uuid4(), workspace_id=ws_id, user_id=user.id, role=role)
+    app.dependency_overrides[get_current_user] = lambda: user
+
+    async def _get_ws(_s: object, target_id: uuid.UUID) -> SimpleNamespace | None:
+        return (
+            ws if target_id == ws_id else SimpleNamespace(id=target_id, name="Other", slug="other")
+        )
+
+    async def _get_mem(
+        _s: object, *, workspace_id: uuid.UUID, user_id: uuid.UUID
+    ) -> SimpleNamespace | None:
+        _ = user_id
+        return member if workspace_id == ws_id else None
+
+    async def _get_def(_s: object, _uid: uuid.UUID) -> tuple[SimpleNamespace, SimpleNamespace]:
+        return ws, member
+
+    stack.enter_context(patch("app.api.dependencies.workspace.get_workspace_by_id", new=_get_ws))
+    stack.enter_context(
+        patch("app.api.dependencies.workspace.get_workspace_membership", new=_get_mem)
+    )
+    stack.enter_context(
+        patch("app.api.dependencies.workspace.get_default_membership_for_user", new=_get_def)
     )
 
 
@@ -206,17 +237,23 @@ async def test_query_history_endpoint_filters_sorts_and_computes_topk_spikes(
     app.dependency_overrides[get_app_db] = lambda: AsyncMock()
     app.dependency_overrides[get_settings] = _settings
     try:
-        with (
-            patch("app.services.query_service.get_cache_service", return_value=fake_cache),
-            patch(
-                "app.services.query_service.list_query_history_rows",
-                new=AsyncMock(return_value=(rows_page, 6)),
-            ),
-            patch(
-                "app.services.query_service.list_workspace_completed_runs_for_telemetry",
-                new=AsyncMock(return_value=all_runs),
-            ),
-        ):
+        with ExitStack() as stack:
+            _bind_auth_workspace(stack, ws_id)
+            stack.enter_context(
+                patch("app.services.query_service.get_cache_service", return_value=fake_cache)
+            )
+            stack.enter_context(
+                patch(
+                    "app.services.query_service.list_query_history_rows",
+                    new=AsyncMock(return_value=(rows_page, 6)),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "app.services.query_service.list_workspace_completed_runs_for_telemetry",
+                    new=AsyncMock(return_value=all_runs),
+                )
+            )
             resp = await api_client.get(
                 "/api/v1/queries/history?page=1&page_size=15&sort_by=execution_time_ms&sort_order=desc",
                 headers={"X-Workspace-Id": str(ws_id)},
@@ -262,59 +299,60 @@ async def test_saved_queries_crud_validation_and_workspace_isolation(
     app.dependency_overrides[get_app_db] = lambda: fake_session
     app.dependency_overrides[get_settings] = _settings
     try:
-        # Reject DML SQL on POST
-        bad_resp = await api_client.post(
-            "/api/v1/saved-queries",
-            json={"title": "Danger", "sql_text": "DROP TABLE orders"},
-        )
-        assert bad_resp.status_code == 422
-
-        with patch(
-            "app.services.saved_query_service.create_saved_query",
-            new=AsyncMock(return_value=created_obj),
-        ):
-            ok_create = await api_client.post(
+        with ExitStack() as stack:
+            _bind_auth_workspace(stack, ws_id)
+            bad_resp = await api_client.post(
                 "/api/v1/saved-queries",
-                json={
-                    "title": "Paid Orders",
-                    "description": "Checks paid orders scan",
-                    "sql_text": "SELECT id FROM orders WHERE status = 'paid'",
-                    "tags": ["Orders"],
-                },
+                json={"title": "Danger", "sql_text": "DROP TABLE orders"},
             )
-        assert ok_create.status_code == 201
-        assert ok_create.json()["title"] == "Paid Orders"
+            assert bad_resp.status_code == 422
 
-        with patch(
-            "app.services.saved_query_service.list_saved_queries",
-            new=AsyncMock(return_value=([created_obj], 1)),
-        ):
-            list_resp = await api_client.get("/api/v1/saved-queries?search=Paid")
-        assert list_resp.status_code == 200
-        assert list_resp.json()["total_count"] == 1
-
-        with patch(
-            "app.services.saved_query_service.get_saved_query_by_id",
-            new=AsyncMock(return_value=created_obj),
-        ):
-            get_ok = await api_client.get(f"/api/v1/saved-queries/{sq_id}")
-            get_forbidden = await api_client.get(
-                f"/api/v1/saved-queries/{sq_id}",
-                headers={"X-Workspace-Id": str(other_ws)},
-            )
-            patch_ok = await api_client.patch(
-                f"/api/v1/saved-queries/{sq_id}",
-                json={"title": "Paid Orders v2"},
-            )
-            delete_forbidden = await api_client.delete(
-                f"/api/v1/saved-queries/{sq_id}",
-                headers={"X-Workspace-Id": str(other_ws)},
-            )
             with patch(
-                "app.services.saved_query_service.delete_saved_query",
-                new=AsyncMock(),
+                "app.services.saved_query_service.create_saved_query",
+                new=AsyncMock(return_value=created_obj),
             ):
-                delete_ok = await api_client.delete(f"/api/v1/saved-queries/{sq_id}")
+                ok_create = await api_client.post(
+                    "/api/v1/saved-queries",
+                    json={
+                        "title": "Paid Orders",
+                        "description": "Checks paid orders scan",
+                        "sql_text": "SELECT id FROM orders WHERE status = 'paid'",
+                        "tags": ["Orders"],
+                    },
+                )
+            assert ok_create.status_code == 201
+            assert ok_create.json()["title"] == "Paid Orders"
+
+            with patch(
+                "app.services.saved_query_service.list_saved_queries",
+                new=AsyncMock(return_value=([created_obj], 1)),
+            ):
+                list_resp = await api_client.get("/api/v1/saved-queries?search=Paid")
+            assert list_resp.status_code == 200
+            assert list_resp.json()["total_count"] == 1
+
+            with patch(
+                "app.services.saved_query_service.get_saved_query_by_id",
+                new=AsyncMock(return_value=created_obj),
+            ):
+                get_ok = await api_client.get(f"/api/v1/saved-queries/{sq_id}")
+                get_forbidden = await api_client.get(
+                    f"/api/v1/saved-queries/{sq_id}",
+                    headers={"X-Workspace-Id": str(other_ws)},
+                )
+                patch_ok = await api_client.patch(
+                    f"/api/v1/saved-queries/{sq_id}",
+                    json={"title": "Paid Orders v2"},
+                )
+                delete_forbidden = await api_client.delete(
+                    f"/api/v1/saved-queries/{sq_id}",
+                    headers={"X-Workspace-Id": str(other_ws)},
+                )
+                with patch(
+                    "app.services.saved_query_service.delete_saved_query",
+                    new=AsyncMock(),
+                ):
+                    delete_ok = await api_client.delete(f"/api/v1/saved-queries/{sq_id}")
     finally:
         app.dependency_overrides.clear()
 

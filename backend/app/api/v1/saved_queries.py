@@ -2,11 +2,14 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, Header, Query, Response, status
+from fastapi import APIRouter, Depends, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies.rate_limit import rate_limit_api
+from app.api.dependencies.workspace import WorkspaceContext, require_header_workspace_role
 from app.core.config import Settings, get_settings
 from app.core.database import get_app_db
+from app.core.rbac import Permissions
 from app.schemas.saved_query import (
     SavedQueryCreateRequest,
     SavedQueryItemResponse,
@@ -21,7 +24,11 @@ from app.services.saved_query_service import (
     update_workspace_saved_query,
 )
 
-router = APIRouter(prefix="/saved-queries", tags=["saved-queries"])
+router = APIRouter(
+    prefix="/saved-queries",
+    tags=["saved-queries"],
+    dependencies=[Depends(rate_limit_api("api"))],
+)
 
 
 @router.get("", response_model=SavedQueryListResponse, summary="List Saved Queries")
@@ -29,13 +36,13 @@ async def list_saved(
     search: str | None = Query(default=None, max_length=200),
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.SAVED_QUERIES_READ)),
     session: AsyncSession = Depends(get_app_db),
 ) -> SavedQueryListResponse:
     """List workspace-owned saved SQL queries with optional search and pagination."""
     return await list_workspace_saved_queries(
         session,
-        workspace_id=x_workspace_id,
+        workspace_id=ctx.workspace_id,
         search=search,
         page=page,
         page_size=page_size,
@@ -50,7 +57,7 @@ async def list_saved(
 )
 async def create_saved(
     payload: SavedQueryCreateRequest,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.SAVED_QUERIES_WRITE)),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> SavedQueryItemResponse:
@@ -59,7 +66,8 @@ async def create_saved(
         session,
         settings,
         payload,
-        workspace_id=x_workspace_id,
+        workspace_id=ctx.workspace_id,
+        user_id=ctx.user.id,
     )
 
 
@@ -70,11 +78,11 @@ async def create_saved(
 )
 async def get_saved(
     id: uuid.UUID,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.SAVED_QUERIES_READ)),
     session: AsyncSession = Depends(get_app_db),
 ) -> SavedQueryItemResponse:
     """Retrieve a single saved query belonging to the active workspace."""
-    return await get_workspace_saved_query(session, id, workspace_id=x_workspace_id)
+    return await get_workspace_saved_query(session, id, workspace_id=ctx.workspace_id)
 
 
 @router.patch(
@@ -85,7 +93,7 @@ async def get_saved(
 async def patch_saved(
     id: uuid.UUID,
     payload: SavedQueryUpdateRequest,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.SAVED_QUERIES_WRITE)),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> SavedQueryItemResponse:
@@ -95,7 +103,7 @@ async def patch_saved(
         settings,
         id,
         payload,
-        workspace_id=x_workspace_id,
+        workspace_id=ctx.workspace_id,
     )
 
 
@@ -106,9 +114,9 @@ async def patch_saved(
 )
 async def remove_saved(
     id: uuid.UUID,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.SAVED_QUERIES_WRITE)),
     session: AsyncSession = Depends(get_app_db),
 ) -> Response:
     """Delete a saved query belonging to the active workspace."""
-    await delete_workspace_saved_query(session, id, workspace_id=x_workspace_id)
+    await delete_workspace_saved_query(session, id, workspace_id=ctx.workspace_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

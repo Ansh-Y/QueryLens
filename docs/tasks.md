@@ -46,5 +46,8 @@
 - [x] Route/vendor bundle code splitting, backend unit coverage >=85%, live Postgres + Redis E2E tests, and Locust load testing
 
 ## Phase 5: Production Auth, Security Hardening & QA
-- [ ] JWT authentication & workspace RBAC endpoints
-- [ ] Rate limiting, end-to-end RLS session verification, and Playwright UI browser suite
+- [x] Argon2id + PyJWT authentication, rotating `refresh_tokens` (Alembic `0002_phase5_auth_rls`), reuse detection, family revocation, and HttpOnly refresh cookies (`/auth/*`, `/users/me`)
+- [x] Workspace CRUD, RBAC (`owner`/`admin`/`member`/`viewer`), anti-escalation guards, and full auth/RBAC protection across all existing workspace endpoints (`/workspaces`, `/connections`, `/queries/*`, `/saved-queries`, `/benchmarks`)
+- [x] Non-superuser `querylens_runtime` DB connections enforcing PostgreSQL RLS via transaction-local `after_begin` `SET LOCAL app.current_workspace_id` + live pool isolation & Celery worker RLS tests
+- [x] Atomic Redis Lua sliding-window rate limiting, pure-ASGI body size caps, strict CORS, security headers, and log secret redaction
+- [x] Frontend Login/Registration, AuthGuard, single-flight 401 refresh, Header workspace switcher, Connections live probe, RBAC Settings UI, Vitest tests, Playwright Chromium E2E suite, and Phase 5 security tests

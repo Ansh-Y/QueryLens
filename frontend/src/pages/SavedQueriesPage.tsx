@@ -9,6 +9,7 @@ import {
   useUpdateSavedQuery,
 } from "../hooks/useQueryAnalysis";
 import { ApiError } from "../services/apiClient";
+import { useAuthStore, canWriteWorkspaceContent, resolveActiveWorkspaceRole } from "../stores/authStore";
 import { useWorkspaceStore } from "../stores/workspaceStore";
 import type { SavedQueryItem } from "../types/query";
 
@@ -22,6 +23,8 @@ function extractError(error: unknown): string {
 export function SavedQueriesPage() {
   const navigate = useNavigate();
   const { setSql } = useWorkspaceStore();
+  const { user, activeWorkspaceId } = useAuthStore();
+  const canWrite = canWriteWorkspaceContent(resolveActiveWorkspaceRole(user, activeWorkspaceId));
 
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -105,8 +108,10 @@ export function SavedQueriesPage() {
 
         <button
           type="button"
+          disabled={!canWrite}
+          title={!canWrite ? "Viewer role is read-only" : undefined}
           onClick={() => setShowCreate((prev) => !prev)}
-          className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+          className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>New Saved Query</span>
@@ -282,22 +287,26 @@ export function SavedQueriesPage() {
                     <Play className="h-3 w-3" />
                     <span>Open in Editor</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => startEdit(item)}
-                    className="inline-flex items-center gap-1 rounded border border-[var(--ql-border)] px-2.5 py-1 text-[11px] hover:border-amber-500/50"
-                  >
-                    <Edit3 className="h-3 w-3" />
-                    <span>Edit</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteMut.mutate(item.id)}
-                    className="inline-flex items-center gap-1 rounded border border-rose-500/30 px-2.5 py-1 text-[11px] text-rose-400 hover:bg-rose-500/10"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    <span>Delete</span>
-                  </button>
+                  {canWrite && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => startEdit(item)}
+                        className="inline-flex items-center gap-1 rounded border border-[var(--ql-border)] px-2.5 py-1 text-[11px] hover:border-amber-500/50"
+                      >
+                        <Edit3 className="h-3 w-3" />
+                        <span>Edit</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => deleteMut.mutate(item.id)}
+                        className="inline-flex items-center gap-1 rounded border border-rose-500/30 px-2.5 py-1 text-[11px] text-rose-400 hover:bg-rose-500/10"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Delete</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
 

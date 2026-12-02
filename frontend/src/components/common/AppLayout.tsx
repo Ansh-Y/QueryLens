@@ -1,3 +1,4 @@
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   Bookmark,
@@ -9,15 +10,21 @@ import {
   GitBranch,
   History,
   Lightbulb,
-  LogIn,
+  LogOut,
   Moon,
+  Plus,
   Settings,
   Sun,
 } from "lucide-react";
-import type { ReactNode } from "react";
-import { NavLink } from "react-router-dom";
+import { type ReactNode, useState } from "react";
+import { NavLink, useNavigate } from "react-router-dom";
 import { useSystemHealth } from "../../hooks/useSystemHealth";
+import { formatApiErrorDetail } from "../../services/apiClient";
+import { fetchCurrentUser, logoutAccount } from "../../services/authApi";
+import { createWorkspace } from "../../services/workspacesApi";
+import { resolveActiveWorkspaceRole, useAuthStore } from "../../stores/authStore";
 import { useUIStore } from "../../stores/uiStore";
+import { useWorkspaceStore } from "../../stores/workspaceStore";
 import { cn } from "../../utils/cn";
 import { StatusBadge } from "./StatusBadge";
 
@@ -31,7 +38,6 @@ const NAV_ITEMS = [
   { to: "/benchmarks", label: "Benchmarks", icon: Gauge },
   { to: "/connections", label: "Connections", icon: Database },
   { to: "/settings", label: "Settings", icon: Settings },
-  { to: "/login", label: "Account", icon: LogIn },
 ];
 
 interface AppLayoutProps {
@@ -39,8 +45,55 @@ interface AppLayoutProps {
 }
 
 export function AppLayout({ children }: AppLayoutProps) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const { theme, sidebarCollapsed, toggleTheme, toggleSidebar } = useUIStore();
+  const { user, activeWorkspaceId, setActiveWorkspaceId, setUser, clearSession } = useAuthStore();
+  const { setActiveJobId, setSelectedConnectionId, setSelectedPlanNodeId } = useWorkspaceStore();
   const { data: health, isError } = useSystemHealth();
+
+  const [creatingWs, setCreatingWs] = useState(false);
+  const [newWsName, setNewWsName] = useState("");
+  const [wsError, setWsError] = useState<string | null>(null);
+
+  const workspaces = user?.workspaces ?? [];
+  const activeRole = resolveActiveWorkspaceRole(user, activeWorkspaceId);
+
+  const handleWorkspaceSwitch = (nextId: string) => {
+    setActiveWorkspaceId(nextId);
+    setActiveJobId(null);
+    setSelectedConnectionId(null);
+    setSelectedPlanNodeId(null);
+    void queryClient.invalidateQueries();
+  };
+
+  const createWsMut = useMutation({
+    mutationFn: (name: string) => createWorkspace({ name }),
+    onSuccess: async (created) => {
+      const updatedUser = await fetchCurrentUser();
+      setUser(updatedUser);
+      handleWorkspaceSwitch(created.id);
+      setNewWsName("");
+      setCreatingWs(false);
+      setWsError(null);
+    },
+    onError: (err) => {
+      setWsError(formatApiErrorDetail(err, "Could not create workspace."));
+    },
+  });
+
+  const handleLogout = async () => {
+    try {
+      await logoutAccount();
+    } catch {
+      // Clear local memory session regardless of transport state.
+    }
+    clearSession();
+    setActiveJobId(null);
+    setSelectedConnectionId(null);
+    queryClient.clear();
+    navigate("/login", { replace: true });
+  };
 
   return (
     <div className="flex min-h-screen bg-[var(--ql-bg)] text-[var(--ql-text)]">
@@ -102,13 +155,43 @@ export function AppLayout({ children }: AppLayoutProps) {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 items-center justify-between border-b border-[var(--ql-border)] bg-[var(--ql-surface)] px-6">
-          <div className="flex items-center gap-3">
-            <span className="text-xs font-medium text-[var(--ql-text-muted)]">
-              PostgreSQL Performance Engineering Platform
-            </span>
+        <header className="flex h-14 items-center justify-between gap-3 border-b border-[var(--ql-border)] bg-[var(--ql-surface)] px-6">
+          <div className="flex items-center gap-2.5">
+            {workspaces.length > 0 ? (
+              <>
+                <select
+                  aria-label="Active Workspace"
+                  value={activeWorkspaceId ?? workspaces[0]?.workspace_id ?? ""}
+                  onChange={(e) => handleWorkspaceSwitch(e.target.value)}
+                  className="max-w-[230px] rounded-md border border-[var(--ql-border)] bg-[var(--ql-bg)] px-2.5 py-1.5 text-xs font-medium text-[var(--ql-text)]"
+                >
+                  {workspaces.map((ws) => (
+                    <option key={ws.workspace_id} value={ws.workspace_id}>
+                      {ws.name} ({ws.role.toUpperCase()})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingWs((prev) => !prev);
+                    setWsError(null);
+                  }}
+                  aria-label="New Workspace"
+                  className="inline-flex items-center gap-1 rounded-md border border-[var(--ql-border)] bg-[var(--ql-surface-elevated)] px-2 py-1.5 text-xs font-medium text-[var(--ql-text)] hover:border-sky-500/50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Workspace</span>
+                </button>
+              </>
+            ) : (
+              <span className="text-xs font-medium text-[var(--ql-text-muted)]">
+                PostgreSQL Performance Engineering Platform
+              </span>
+            )}
           </div>
-          <div className="flex items-center gap-3">
+
+          <div className="flex items-center gap-2.5">
             {isError ? (
               <StatusBadge tone="danger">Backend Offline</StatusBadge>
             ) : health?.status === "ready" ? (
@@ -118,6 +201,18 @@ export function AppLayout({ children }: AppLayoutProps) {
             ) : (
               <StatusBadge tone="neutral">Checking API...</StatusBadge>
             )}
+
+            {user && (
+              <div className="hidden items-center gap-2 rounded-md border border-[var(--ql-border)] bg-[var(--ql-bg)] px-2.5 py-1 text-xs md:flex">
+                <span className="font-medium text-[var(--ql-text)]">{user.full_name}</span>
+                {activeRole && (
+                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-400">
+                    {activeRole.toUpperCase()}
+                  </span>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               onClick={toggleTheme}
@@ -125,10 +220,63 @@ export function AppLayout({ children }: AppLayoutProps) {
               className="inline-flex items-center gap-1.5 rounded-md border border-[var(--ql-border)] bg-[var(--ql-surface-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--ql-text)] hover:border-sky-500/50"
             >
               {theme === "dark" ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
-              <span>{theme === "dark" ? "Light" : "Dark"}</span>
+              <span className="hidden sm:inline">{theme === "dark" ? "Light" : "Dark"}</span>
             </button>
+
+            {user && (
+              <button
+                type="button"
+                onClick={handleLogout}
+                aria-label="Sign Out"
+                className="inline-flex items-center gap-1.5 rounded-md border border-[var(--ql-border)] bg-[var(--ql-surface-elevated)] px-2.5 py-1.5 text-xs font-medium text-[var(--ql-text)] hover:border-rose-500/50 hover:text-rose-400"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Sign Out</span>
+              </button>
+            )}
           </div>
         </header>
+
+        {creatingWs && (
+          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--ql-border)] bg-[var(--ql-surface-elevated)] px-6 py-2.5 text-xs">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (newWsName.trim().length >= 2) {
+                  createWsMut.mutate(newWsName.trim());
+                }
+              }}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <input
+                type="text"
+                required
+                minLength={2}
+                maxLength={120}
+                value={newWsName}
+                onChange={(e) => setNewWsName(e.target.value)}
+                placeholder="New workspace name (e.g. Payments Team)"
+                aria-label="New Workspace Name"
+                className="w-64 rounded border border-[var(--ql-border)] bg-[var(--ql-bg)] px-2.5 py-1 text-xs text-[var(--ql-text)]"
+              />
+              <button
+                type="submit"
+                disabled={createWsMut.isPending}
+                className="rounded bg-sky-600 px-3 py-1 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-60"
+              >
+                Create
+              </button>
+              <button
+                type="button"
+                onClick={() => setCreatingWs(false)}
+                className="rounded border border-[var(--ql-border)] px-2.5 py-1 text-xs text-[var(--ql-text-muted)]"
+              >
+                Cancel
+              </button>
+            </form>
+            {wsError && <span className="text-rose-400">{wsError}</span>}
+          </div>
+        )}
 
         <main className="flex-1 p-6">{children}</main>
       </div>

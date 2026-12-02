@@ -15,7 +15,6 @@ from app.core.config import Settings
 from app.core.security import CredentialCipher, CredentialEncryptionError
 from app.models.connection import DBConnection
 from app.models.saved_query import SavedQuery
-from app.repositories.connection_repo import DEFAULT_DEMO_WORKSPACE_ID
 from app.schemas.query import AutocompleteSuggestionSchema, SQLAutocompleteResponse
 
 logger = logging.getLogger(__name__)
@@ -160,23 +159,22 @@ async def get_autocomplete_suggestions(
     settings: Settings,
     *,
     prefix: str,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
     connection_id: uuid.UUID | None = None,
     limit: int = 15,
 ) -> SQLAutocompleteResponse:
     """Suggest SQL keywords, workspace tables, and columns matching `prefix` via Trie."""
-    authorized_workspace = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
-    ws_str = str(authorized_workspace)
+    ws_str = str(workspace_id)
 
     trie = SQLAutocompleteTrie(include_default_keywords=True)
-    objects = await _load_workspace_objects(session, settings, authorized_workspace, connection_id)
+    objects = await _load_workspace_objects(session, settings, workspace_id, connection_id)
     for token, kind, detail, weight in objects:
         trie.insert(token, kind=kind, workspace_id=ws_str, detail=detail, weight=weight)
 
     matches = trie.suggest(prefix, workspace_id=ws_str, limit=limit)
     return SQLAutocompleteResponse(
         prefix=prefix,
-        workspace_id=authorized_workspace,
+        workspace_id=workspace_id,
         suggestions=[
             AutocompleteSuggestionSchema(token=m.token, kind=m.kind, detail=m.detail)
             for m in matches

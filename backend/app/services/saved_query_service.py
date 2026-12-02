@@ -13,7 +13,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings
 from app.models.connection import DBConnection
 from app.models.saved_query import SavedQuery
-from app.repositories.connection_repo import DEFAULT_DEMO_USER_ID, DEFAULT_DEMO_WORKSPACE_ID
 from app.repositories.saved_query_repo import (
     create_saved_query,
     delete_saved_query,
@@ -44,9 +43,8 @@ def _to_item_response(item: SavedQuery) -> SavedQueryItemResponse:
     )
 
 
-def _enforce_workspace_owner(item: SavedQuery, workspace_id: uuid.UUID | None) -> None:
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
-    if item.workspace_id != authorized:
+def _enforce_workspace_owner(item: SavedQuery, workspace_id: uuid.UUID) -> None:
+    if item.workspace_id != workspace_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied: saved query does not belong to the active workspace.",
@@ -107,23 +105,22 @@ def _clean_tags(raw_tags: list[str] | None) -> list[str]:
 async def list_workspace_saved_queries(
     session: AsyncSession,
     *,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
     search: str | None = None,
     page: int = 1,
     page_size: int = 20,
 ) -> SavedQueryListResponse:
     """List workspace saved queries with search and pagination."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
     items, total = await list_saved_queries(
         session,
-        workspace_id=authorized,
+        workspace_id=workspace_id,
         search=search,
         page=page,
         page_size=page_size,
     )
     total_pages = max(1, math.ceil(total / page_size)) if total > 0 else 1
     return SavedQueryListResponse(
-        workspace_id=authorized,
+        workspace_id=workspace_id,
         items=[_to_item_response(item) for item in items],
         total_count=total,
         page=page,
@@ -137,25 +134,25 @@ async def create_workspace_saved_query(
     settings: Settings,
     payload: SavedQueryCreateRequest,
     *,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
 ) -> SavedQueryItemResponse:
     """Validate SQL, verify workspace ownership, and create a SavedQuery."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
-    await _verify_workspace_connection(session, authorized, payload.connection_id)
+    await _verify_workspace_connection(session, workspace_id, payload.connection_id)
     _, fp_digest = _validate_and_fingerprint_sql(payload.sql_text, settings)
 
     created = await create_saved_query(
         session,
-        workspace_id=authorized,
+        workspace_id=workspace_id,
         connection_id=payload.connection_id,
-        created_by=DEFAULT_DEMO_USER_ID if authorized == DEFAULT_DEMO_WORKSPACE_ID else None,
+        created_by=user_id,
         title=payload.title,
         description=payload.description,
         sql_text=payload.sql_text,
         sql_fingerprint=fp_digest,
         tags=_clean_tags(payload.tags),
     )
-    invalidate_autocomplete_cache(authorized)
+    invalidate_autocomplete_cache(workspace_id)
     return _to_item_response(created)
 
 
@@ -163,7 +160,7 @@ async def get_workspace_saved_query(
     session: AsyncSession,
     saved_query_id: uuid.UUID,
     *,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
 ) -> SavedQueryItemResponse:
     """Fetch a single saved query verifying workspace ownership."""
     item = await get_saved_query_by_id(session, saved_query_id)
@@ -179,7 +176,7 @@ async def update_workspace_saved_query(
     saved_query_id: uuid.UUID,
     payload: SavedQueryUpdateRequest,
     *,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
 ) -> SavedQueryItemResponse:
     """Partially update an existing saved query and recompute SQL fingerprint when edited."""
     item = await get_saved_query_by_id(session, saved_query_id)
@@ -187,9 +184,8 @@ async def update_workspace_saved_query(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Saved query not found.")
     _enforce_workspace_owner(item, workspace_id)
 
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
     if payload.connection_id is not None:
-        await _verify_workspace_connection(session, authorized, payload.connection_id)
+        await _verify_workspace_connection(session, workspace_id, payload.connection_id)
         item.connection_id = payload.connection_id
     if payload.title is not None:
         item.title = payload.title.strip()
@@ -204,7 +200,7 @@ async def update_workspace_saved_query(
 
     await session.commit()
     await session.refresh(item)
-    invalidate_autocomplete_cache(authorized)
+    invalidate_autocomplete_cache(workspace_id)
     return _to_item_response(item)
 
 
@@ -212,7 +208,7 @@ async def delete_workspace_saved_query(
     session: AsyncSession,
     saved_query_id: uuid.UUID,
     *,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
 ) -> None:
     """Delete a saved query belonging to the active workspace."""
     item = await get_saved_query_by_id(session, saved_query_id)

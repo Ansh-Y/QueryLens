@@ -3,7 +3,8 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useAuthStore } from "../stores/authStore";
 import { BenchmarksPage } from "./BenchmarksPage";
 import { HistoryPage } from "./HistoryPage";
 import { SavedQueriesPage } from "./SavedQueriesPage";
@@ -27,8 +28,38 @@ function renderWithProviders(ui: ReactNode) {
 }
 
 describe("Phase 4 Frontend Pages", () => {
+  beforeEach(() => {
+    useAuthStore.setState({
+      authStatus: "authenticated",
+      accessToken: "test-access-token",
+      activeWorkspaceId: "00000000-0000-4000-8000-000000000002",
+      user: {
+        id: "user-1",
+        email: "dev@example.com",
+        full_name: "Dev User",
+        is_active: true,
+        created_at: "2026-12-02T00:00:00Z",
+        default_workspace_id: "00000000-0000-4000-8000-000000000002",
+        workspaces: [
+          {
+            workspace_id: "00000000-0000-4000-8000-000000000002",
+            name: "Dev Workspace",
+            slug: "dev-ws",
+            role: "member",
+          },
+        ],
+      },
+    });
+  });
+
   afterEach(() => {
     vi.restoreAllMocks();
+    useAuthStore.setState({
+      authStatus: "initializing",
+      accessToken: null,
+      user: null,
+      activeWorkspaceId: null,
+    });
   });
 
   it("renders Query History items, Top-K slow fingerprints, and latency spike alerts", async () => {

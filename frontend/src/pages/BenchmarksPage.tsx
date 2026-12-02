@@ -5,6 +5,11 @@ import { EmptyState } from "../components/common/EmptyState";
 import { StatusBadge } from "../components/common/StatusBadge";
 import { useBenchmarks, useConnections, useCreateBenchmark } from "../hooks/useQueryAnalysis";
 import { ApiError } from "../services/apiClient";
+import {
+  canWriteWorkspaceContent,
+  resolveActiveWorkspaceRole,
+  useAuthStore,
+} from "../stores/authStore";
 import type { BenchmarkRunItem } from "../types/query";
 
 function extractBenchmarkError(err: unknown): string {
@@ -153,6 +158,8 @@ function BenchmarkComparisonCard({ item }: { item: BenchmarkRunItem }) {
 }
 
 export function BenchmarksPage() {
+  const { user, activeWorkspaceId } = useAuthStore();
+  const canWrite = canWriteWorkspaceContent(resolveActiveWorkspaceRole(user, activeWorkspaceId));
   const [showForm, setShowForm] = useState(false);
   const [name, setName] = useState("Subquery vs Keyed Lookup Comparison");
   const [optimizationLabel, setOptimizationLabel] = useState("Narrow projection + indexed filter");
@@ -197,8 +204,10 @@ export function BenchmarksPage() {
 
         <button
           type="button"
+          disabled={!canWrite}
+          title={!canWrite ? "Viewer role is read-only" : undefined}
           onClick={() => setShowForm((prev) => !prev)}
-          className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+          className="inline-flex items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-50"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>New Benchmark</span>

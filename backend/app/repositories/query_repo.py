@@ -34,6 +34,7 @@ async def create_query_run(
     *,
     workspace_id: uuid.UUID,
     connection_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
     raw_sql: str,
     normalized_sql: str | None,
     sql_fingerprint: str | None,
@@ -43,6 +44,7 @@ async def create_query_run(
     query_run = QueryRun(
         workspace_id=workspace_id,
         connection_id=connection_id,
+        user_id=user_id,
         raw_sql=raw_sql,
         normalized_sql=normalized_sql,
         sql_fingerprint=sql_fingerprint,

@@ -112,12 +112,78 @@ async def ensure_default_demo_connection(
     return connection
 
 
-async def list_active_connections(session: AsyncSession) -> list[DBConnection]:
-    """Return active target connections ordered with the demo database first."""
-    result = await session.scalars(
+async def ensure_workspace_demo_connection(
+    session: AsyncSession,
+    *,
+    workspace_id: uuid.UUID,
+    host: str,
+    port: int,
+    database_name: str,
+    username: str,
+    encrypted_password: str,
+) -> DBConnection:
+    """Idempotently provision an isolated controlled demo connection for `workspace_id`."""
+    existing_res = await session.scalars(
         select(DBConnection)
-        .where(DBConnection.is_active.is_(True))
-        .order_by(DBConnection.is_demo.desc(), DBConnection.name.asc())
+        .where(
+            DBConnection.workspace_id == workspace_id,
+            DBConnection.is_demo.is_(True),
+            DBConnection.is_active.is_(True),
+        )
+        .order_by(DBConnection.created_at.asc())
+    )
+    existing = existing_res.first()
+    if existing is not None:
+        changed = False
+        if existing.host != host:
+            existing.host = host
+            changed = True
+        if existing.port != port:
+            existing.port = port
+            changed = True
+        if existing.database_name != database_name:
+            existing.database_name = database_name
+            changed = True
+        if existing.username != username:
+            existing.username = username
+            changed = True
+        if changed:
+            existing.encrypted_password = encrypted_password
+            await session.commit()
+            await session.refresh(existing)
+        return existing
+
+    conn = DBConnection(
+        workspace_id=workspace_id,
+        name="Controlled Demo DB (querylens_demo)",
+        engine="postgresql",
+        host=host,
+        port=port,
+        database_name=database_name,
+        username=username,
+        encrypted_password=encrypted_password,
+        ssl_mode="prefer",
+        is_demo=True,
+        allow_explain_analyze=False,
+        is_active=True,
+    )
+    session.add(conn)
+    await session.commit()
+    await session.refresh(conn)
+    return conn
+
+
+async def list_active_connections(
+    session: AsyncSession,
+    *,
+    workspace_id: uuid.UUID | None = None,
+) -> list[DBConnection]:
+    """Return active target connections scoped to `workspace_id`."""
+    stmt = select(DBConnection).where(DBConnection.is_active.is_(True))
+    if workspace_id is not None:
+        stmt = stmt.where(DBConnection.workspace_id == workspace_id)
+    result = await session.scalars(
+        stmt.order_by(DBConnection.is_demo.desc(), DBConnection.name.asc())
     )
     return list(result.all())
 

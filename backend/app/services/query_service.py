@@ -18,7 +18,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import Settings, get_settings
 from app.core.security import redact_sql_literals
 from app.models.query_run import QueryRun
-from app.repositories.connection_repo import DEFAULT_DEMO_WORKSPACE_ID
 from app.repositories.query_repo import (
     create_query_run,
     get_query_run_by_idempotency_key,
@@ -67,10 +66,9 @@ def _to_error_schemas(validation: SQLValidationResult) -> list[SQLValidationErro
     return [SQLValidationErrorSchema(**asdict(err)) for err in validation.errors]
 
 
-def _enforce_workspace_access(query_run: QueryRun, workspace_id: uuid.UUID | None) -> None:
+def _enforce_workspace_access(query_run: QueryRun, workspace_id: uuid.UUID) -> None:
     """Ensure the requested query run belongs to the caller's authorized workspace."""
-    authorized_workspace = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
-    if query_run.workspace_id != authorized_workspace:
+    if query_run.workspace_id != workspace_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Access denied: query run does not belong to the active workspace.",
@@ -105,15 +103,14 @@ async def validate_sql_query_cached(
     sql: str,
     settings: Settings,
     *,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
 ) -> QueryValidateResponse:
     """Validate SQL and cache valid AST/fingerprint metadata in L1 LRU + Redis L2."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
     cache = get_cache_service()
     sql_digest = hashlib.sha256(sql.strip().encode("utf-8")).hexdigest()[:32]
     cached = await cache.get_json(
         settings,
-        workspace_id=authorized,
+        workspace_id=workspace_id,
         namespace="validate",
         item_key=sql_digest,
     )
@@ -124,7 +121,7 @@ async def validate_sql_query_cached(
     if response.is_valid:
         await cache.set_json(
             settings,
-            workspace_id=authorized,
+            workspace_id=workspace_id,
             namespace="validate",
             item_key=sql_digest,
             payload=response.model_dump(mode="json"),
@@ -133,11 +130,17 @@ async def validate_sql_query_cached(
     return response
 
 
-def dispatch_analysis_job(query_run_id: uuid.UUID) -> str:
+def dispatch_analysis_job(
+    query_run_id: uuid.UUID,
+    workspace_id: uuid.UUID | None = None,
+) -> str:
     """Enqueue an asynchronous Celery task to execute PostgreSQL EXPLAIN."""
+    args = [str(query_run_id)]
+    if workspace_id is not None:
+        args.append(str(workspace_id))
     async_result = celery_app.send_task(
         "querylens.queries.analyze",
-        args=[str(query_run_id)],
+        args=args,
     )
     return str(async_result.id)
 
@@ -146,6 +149,9 @@ async def submit_query_analysis(
     session: AsyncSession,
     settings: Settings,
     payload: QueryAnalyzeRequest,
+    *,
+    workspace_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
     idempotency_key: str | None = None,
 ) -> QueryAnalyzeResponse:
     """Validate SQL, persist a QueryRun row, and enqueue a Celery analysis job."""
@@ -160,7 +166,12 @@ async def submit_query_analysis(
         )
 
     try:
-        connection = await resolve_approved_connection(session, settings, payload.connection_id)
+        connection = await resolve_approved_connection(
+            session,
+            settings,
+            payload.connection_id,
+            workspace_id=workspace_id,
+        )
     except ConnectionValidationError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
@@ -192,6 +203,7 @@ async def submit_query_analysis(
         session,
         workspace_id=connection.workspace_id,
         connection_id=connection.id,
+        user_id=user_id,
         raw_sql=payload.sql,
         normalized_sql=validation.normalized_sql,
         sql_fingerprint=fp_digest,
@@ -199,7 +211,7 @@ async def submit_query_analysis(
     )
 
     try:
-        task_id = dispatch_analysis_job(query_run.id)
+        task_id = dispatch_analysis_job(query_run.id, connection.workspace_id)
     except Exception as exc:
         logger.exception(
             "Failed to enqueue query analysis task for run %s (sql=%s)",
@@ -241,7 +253,8 @@ async def submit_query_analysis(
 async def get_query_job_status(
     session: AsyncSession,
     job_id: uuid.UUID,
-    workspace_id: uuid.UUID | None = None,
+    *,
+    workspace_id: uuid.UUID,
 ) -> QueryJobStatusResponse:
     """Retrieve lifecycle status and summary metrics for a submitted query analysis job."""
     query_run = await get_query_run_with_plan(session, job_id)
@@ -272,16 +285,16 @@ async def get_query_job_status(
 async def get_query_execution_plan(
     session: AsyncSession,
     query_run_id: uuid.UUID,
-    workspace_id: uuid.UUID | None = None,
+    *,
+    workspace_id: uuid.UUID,
     settings: Settings | None = None,
 ) -> QueryPlanResponse:
     """Retrieve the persisted PostgreSQL JSON plan and normalized tree for a QueryRun."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
     effective_settings = settings or get_settings()
     cache = get_cache_service()
     cached = await cache.get_json(
         effective_settings,
-        workspace_id=authorized,
+        workspace_id=workspace_id,
         namespace="plan",
         item_key=str(query_run_id),
     )
@@ -340,16 +353,16 @@ async def get_query_execution_plan(
 async def get_query_recommendations(
     session: AsyncSession,
     query_run_id: uuid.UUID,
-    workspace_id: uuid.UUID | None = None,
+    *,
+    workspace_id: uuid.UUID,
     settings: Settings | None = None,
 ) -> QueryRecommendationsResponse:
     """Retrieve persisted optimization recommendations for a completed QueryRun."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
     effective_settings = settings or get_settings()
     cache = get_cache_service()
     cached = await cache.get_json(
         effective_settings,
-        workspace_id=authorized,
+        workspace_id=workspace_id,
         namespace="recs",
         item_key=str(query_run_id),
     )
@@ -436,7 +449,7 @@ async def get_query_history(
     session: AsyncSession,
     *,
     settings: Settings,
-    workspace_id: uuid.UUID | None = None,
+    workspace_id: uuid.UUID,
     status_filter: str | None = None,
     fingerprint: str | None = None,
     search: str | None = None,
@@ -450,7 +463,7 @@ async def get_query_history(
     page_size: int = 20,
 ) -> QueryHistoryResponse:
     """List paginated workspace query history with Top-K slow query & latency spike analytics."""
-    authorized = workspace_id or DEFAULT_DEMO_WORKSPACE_ID
+    authorized = workspace_id
     cache = get_cache_service()
     gen = await cache.get_namespace_generation(settings, authorized, "history")
     filter_hash = hash_cache_params(

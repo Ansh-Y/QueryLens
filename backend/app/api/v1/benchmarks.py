@@ -2,11 +2,14 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, Header, Query, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.dependencies.rate_limit import rate_limit_api, require_workspace_role_with_heavy_limit
+from app.api.dependencies.workspace import WorkspaceContext, require_header_workspace_role
 from app.core.config import Settings, get_settings
 from app.core.database import get_app_db
+from app.core.rbac import Permissions
 from app.schemas.benchmark import (
     BenchmarkCreateRequest,
     BenchmarkListResponse,
@@ -18,7 +21,11 @@ from app.services.benchmark_service import (
     list_workspace_benchmarks,
 )
 
-router = APIRouter(prefix="/benchmarks", tags=["benchmarks"])
+router = APIRouter(
+    prefix="/benchmarks",
+    tags=["benchmarks"],
+    dependencies=[Depends(rate_limit_api("api"))],
+)
 
 
 @router.post(
@@ -29,7 +36,9 @@ router = APIRouter(prefix="/benchmarks", tags=["benchmarks"])
 )
 async def create_benchmark(
     payload: BenchmarkCreateRequest,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(
+        require_workspace_role_with_heavy_limit(Permissions.BENCHMARKS_WRITE, bucket="benchmark")
+    ),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> BenchmarkRunResponse:
@@ -38,7 +47,8 @@ async def create_benchmark(
         session,
         settings,
         payload,
-        workspace_id=x_workspace_id,
+        workspace_id=ctx.workspace_id,
+        user_id=ctx.user.id,
     )
 
 
@@ -50,7 +60,7 @@ async def create_benchmark(
 async def list_benchmarks(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.BENCHMARKS_READ)),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> BenchmarkListResponse:
@@ -58,7 +68,7 @@ async def list_benchmarks(
     return await list_workspace_benchmarks(
         session,
         settings=settings,
-        workspace_id=x_workspace_id,
+        workspace_id=ctx.workspace_id,
         page=page,
         page_size=page_size,
     )
@@ -71,7 +81,7 @@ async def list_benchmarks(
 )
 async def get_benchmark(
     id: uuid.UUID,
-    x_workspace_id: uuid.UUID | None = Header(default=None, alias="X-Workspace-Id"),
+    ctx: WorkspaceContext = Depends(require_header_workspace_role(Permissions.BENCHMARKS_READ)),
     session: AsyncSession = Depends(get_app_db),
     settings: Settings = Depends(get_settings),
 ) -> BenchmarkRunResponse:
@@ -80,5 +90,5 @@ async def get_benchmark(
         session,
         id,
         settings=settings,
-        workspace_id=x_workspace_id,
+        workspace_id=ctx.workspace_id,
     )

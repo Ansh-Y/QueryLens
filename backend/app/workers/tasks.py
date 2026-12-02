@@ -18,7 +18,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import delete, func, select
 
 from app.core.config import Settings, get_settings
-from app.core.database import get_sync_app_session
+from app.core.database import get_sync_app_session, set_sync_workspace_context
 from app.core.security import CredentialCipher, CredentialEncryptionError, redact_sql_literals
 from app.models.connection import DBConnection
 from app.models.query_plan import QueryPlan
@@ -142,9 +142,17 @@ def _execute_demo_explain_json(
         return raw_plan, table_stats, index_metadata
 
 
-def _mark_run_failed(query_run_uuid: uuid.UUID, status_value: str, message: str) -> None:
-    ws_id: uuid.UUID | None = None
+def _mark_run_failed(
+    query_run_uuid: uuid.UUID,
+    status_value: str,
+    message: str,
+    *,
+    workspace_id: uuid.UUID | None = None,
+) -> None:
+    ws_id: uuid.UUID | None = workspace_id
     with get_sync_app_session() as session:
+        if ws_id is not None:
+            set_sync_workspace_context(session, ws_id)
         run = session.scalar(select(QueryRun).where(QueryRun.id == query_run_uuid))
         if run is None:
             return
@@ -181,6 +189,7 @@ def _load_workspace_fingerprint_stats(
     prior_avg_plan: float | None = None
 
     with get_sync_app_session() as session:
+        set_sync_workspace_context(session, workspace_id)
         res = session.execute(
             select(
                 func.count(QueryRun.id),
@@ -249,7 +258,11 @@ def _load_workspace_fingerprint_stats(
     name="querylens.queries.analyze",
     max_retries=3,
 )
-def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
+def analyze_query_task(
+    self: Task,
+    query_run_id: str,
+    workspace_id: str | None = None,
+) -> dict[str, Any]:
     """Execute PostgreSQL EXPLAIN, parse plan tree, generate recommendations, and persist all."""
     settings = get_settings()
     try:
@@ -258,10 +271,20 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
         logger.error("Invalid query_run_id passed to Celery worker: %s", query_run_id)
         return {"status": "invalid_id", "query_run_id": query_run_id}
 
+    task_ws_uuid: uuid.UUID | None = None
+    if workspace_id is not None:
+        try:
+            task_ws_uuid = uuid.UUID(workspace_id)
+        except ValueError:
+            logger.error("Invalid workspace_id passed to Celery worker: %s", workspace_id)
+            return {"status": "invalid_workspace_id", "query_run_id": query_run_id}
+
     with get_sync_app_session() as session:
+        if task_ws_uuid is not None:
+            set_sync_workspace_context(session, task_ws_uuid)
         query_run = session.scalar(select(QueryRun).where(QueryRun.id == run_uuid))
         if query_run is None:
-            logger.warning("QueryRun %s not found in Application DB.", query_run_id)
+            logger.warning("QueryRun %s not found under authorized workspace RLS.", query_run_id)
             return {"status": "missing", "query_run_id": query_run_id}
 
         existing_plan = session.scalar(select(QueryPlan).where(QueryPlan.query_run_id == run_uuid))
@@ -278,7 +301,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
             return {"status": "failed", "query_run_id": query_run_id}
 
         raw_sql = query_run.raw_sql
-        workspace_id = query_run.workspace_id
+        resolved_workspace_id = query_run.workspace_id
         query_run.status = "running"
         query_run.started_at = query_run.started_at or datetime.now(UTC)
         query_run.error_message = None
@@ -286,7 +309,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
     validation = validate_sql(raw_sql, max_length=settings.max_sql_length)
     if not validation.is_valid or not validation.normalized_sql:
         error_msg = "; ".join(err.message for err in validation.errors) or "SQL validation failed."
-        _mark_run_failed(run_uuid, "failed", error_msg)
+        _mark_run_failed(run_uuid, "failed", error_msg, workspace_id=resolved_workspace_id)
         return {"status": "failed", "query_run_id": query_run_id, "error": error_msg}
 
     sql_fp: str | None = None
@@ -306,7 +329,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
         )
         parsed = parse_explain_json(raw_plan)
         fp_stats = _load_workspace_fingerprint_stats(
-            workspace_id,
+            resolved_workspace_id,
             sql_fp,
             current_run_id=run_uuid,
             current_total_cost=parsed.metrics.total_cost,
@@ -327,7 +350,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
             query_run_id,
             redact_sql_literals(raw_sql[:120]),
         )
-        _mark_run_failed(run_uuid, "timed_out", msg)
+        _mark_run_failed(run_uuid, "timed_out", msg, workspace_id=resolved_workspace_id)
         return {"status": "timed_out", "query_run_id": query_run_id}
     except psycopg.OperationalError as exc:
         logger.warning(
@@ -341,7 +364,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
             countdown = 2 ** (self.request.retries + 1)
             raise self.retry(exc=exc, countdown=countdown) from exc
         msg = f"Target database connection error: {exc}"
-        _mark_run_failed(run_uuid, "failed", msg)
+        _mark_run_failed(run_uuid, "failed", msg, workspace_id=resolved_workspace_id)
         return {"status": "failed", "query_run_id": query_run_id, "error": msg}
     except (
         psycopg.Error,
@@ -357,16 +380,16 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
             type(exc).__name__,
             redact_sql_literals(raw_sql[:120]),
         )
-        _mark_run_failed(run_uuid, "failed", msg)
+        _mark_run_failed(run_uuid, "failed", msg, workspace_id=resolved_workspace_id)
         return {"status": "failed", "query_run_id": query_run_id, "error": msg}
     except SoftTimeLimitExceeded:
         msg = "Celery worker task exceeded soft time limit."
-        _mark_run_failed(run_uuid, "timed_out", msg)
+        _mark_run_failed(run_uuid, "timed_out", msg, workspace_id=resolved_workspace_id)
         return {"status": "timed_out", "query_run_id": query_run_id}
     except Exception as exc:
         msg = f"Unexpected worker error: {type(exc).__name__}"
         logger.exception("Unexpected error analyzing QueryRun %s", query_run_id)
-        _mark_run_failed(run_uuid, "failed", msg)
+        _mark_run_failed(run_uuid, "failed", msg, workspace_id=resolved_workspace_id)
         return {"status": "failed", "query_run_id": query_run_id, "error": msg}
 
     normalized_tree_payload = dict(parsed.normalized_tree_json)
@@ -375,6 +398,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
     }
 
     with get_sync_app_session() as session:
+        set_sync_workspace_context(session, resolved_workspace_id)
         query_run = session.scalar(select(QueryRun).where(QueryRun.id == run_uuid))
         if query_run is None:
             return {"status": "missing", "query_run_id": query_run_id}
@@ -433,7 +457,7 @@ def analyze_query_task(self: Task, query_run_id: str) -> dict[str, Any]:
 
     get_cache_service().invalidate_query_run_sync(
         settings.redis_url,
-        workspace_id=workspace_id,
+        workspace_id=resolved_workspace_id,
         query_run_id=run_uuid,
     )
 

@@ -1,9 +1,10 @@
 """Database engines and session factories for the Application DB and Controlled Demo DB."""
 
+import uuid
 from collections.abc import AsyncGenerator, Generator
 from contextlib import contextmanager
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -16,9 +17,9 @@ from app.core.config import Settings, get_settings
 
 
 def build_async_app_engine(settings: Settings) -> AsyncEngine:
-    """Create the async SQLAlchemy engine for the control-plane Application DB."""
+    """Create the async SQLAlchemy engine for runtime API DB access (enforces RLS)."""
     return create_async_engine(
-        settings.app_database_url,
+        settings.app_runtime_database_url,
         pool_pre_ping=True,
         pool_size=10,
         max_overflow=20,
@@ -26,9 +27,9 @@ def build_async_app_engine(settings: Settings) -> AsyncEngine:
 
 
 def build_sync_app_engine(settings: Settings) -> Engine:
-    """Create the sync SQLAlchemy engine for Alembic migrations and Celery workers."""
+    """Create the sync SQLAlchemy engine for runtime Celery worker DB access (enforces RLS)."""
     return create_engine(
-        settings.app_database_url,
+        settings.app_runtime_database_url,
         pool_pre_ping=True,
         pool_size=5,
         max_overflow=10,
@@ -63,10 +64,50 @@ SyncAppSessionLocal = sessionmaker(
 )
 
 
+@event.listens_for(Session, "after_begin")
+def _set_workspace_rls_on_begin(session: Session, _transaction: object, connection: object) -> None:
+    """Apply transaction-local PostgreSQL RLS workspace GUC whenever a transaction begins."""
+    ws_id = session.info.get("workspace_id")
+    if ws_id is None:
+        return
+    connection.execute(  # type: ignore[attr-defined]
+        text("SELECT set_config('app.current_workspace_id', :ws_id, true)"),
+        {"ws_id": str(ws_id)},
+    )
+
+
+async def set_async_workspace_context(session: AsyncSession, workspace_id: uuid.UUID) -> None:
+    """Bind workspace RLS context to an async session for current and subsequent transactions."""
+    if isinstance(getattr(session, "info", None), dict):
+        session.info["workspace_id"] = str(workspace_id)
+    if isinstance(session, AsyncSession) and session.in_transaction():
+        await session.execute(
+            text("SELECT set_config('app.current_workspace_id', :ws_id, true)").bindparams(
+                ws_id=str(workspace_id)
+            )
+        )
+
+
+def set_sync_workspace_context(session: Session, workspace_id: uuid.UUID) -> None:
+    """Bind workspace RLS context to a sync session for current and subsequent transactions."""
+    if isinstance(getattr(session, "info", None), dict):
+        session.info["workspace_id"] = str(workspace_id)
+    if isinstance(session, Session) and session.in_transaction():
+        session.execute(
+            text("SELECT set_config('app.current_workspace_id', :ws_id, true)").bindparams(
+                ws_id=str(workspace_id)
+            )
+        )
+
+
 async def get_app_db() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency yielding an async session for the Application DB."""
     async with AsyncAppSessionLocal() as session:
-        yield session
+        try:
+            yield session
+        finally:
+            if isinstance(getattr(session, "info", None), dict):
+                session.info.pop("workspace_id", None)
 
 
 @contextmanager
@@ -80,4 +121,6 @@ def get_sync_app_session() -> Generator[Session, None, None]:
         session.rollback()
         raise
     finally:
+        if isinstance(getattr(session, "info", None), dict):
+            session.info.pop("workspace_id", None)
         session.close()
